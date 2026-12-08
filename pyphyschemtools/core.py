@@ -67,7 +67,6 @@ def smart_trim(img):
         tuple: A 4-tuple (left, upper, right, lower) defining the crop box, 
                or None if the image is uniform/empty.
     """
-    import sys
     from pathlib import Path
     from PIL import Image, ImageOps
 
@@ -95,7 +94,6 @@ def crop_images(input_files, process_folder=False):
     Returns:
         None: Prints status messages to the console for each file processed.
     """
-    import sys
     from pathlib import Path
     from PIL import Image, ImageOps
 
@@ -179,31 +177,75 @@ def save_fig(path_with_name: str, fig=None, dpi: int = 300, **kwargs):
 
 def save_data(df, path_with_name: str, **kwargs):
     """
-    Saves a Pandas DataFrame to CSV or Excel, automatically creating missing directories.
+    Saves a Pandas DataFrame to CSV, Excel, or pickle, automatically creating
+    missing directories.
 
     Args:
         df (pd.DataFrame): The DataFrame to save.
-        path_with_name (str): The path and filename (e.g., "data/results.csv").
-        **kwargs: Additional arguments passed to to_csv or to_excel (e.g., index=True).
+        path_with_name (str): The path and filename (e.g., "data/results.csv",
+            "data/results.xlsx", "data/results.pickle"). The extension
+            selects the format.
+        **kwargs: Additional arguments passed to `to_csv`/`to_excel`
+            (ignored for `.pickle`/`.pkl`, which use `to_pickle`).
+
+    Raises:
+        ValueError: if the extension is not one of .csv, .xlsx, .xls,
+            .pickle, .pkl.
     """
     from pathlib import Path
-    
+
     full_path = Path(path_with_name)
     if full_path.parent:
         full_path.parent.mkdir(parents=True, exist_ok=True)
-    
+
     ext = full_path.suffix.lower()
-    # Default index to False unless specified by the user
     index_option = kwargs.pop('index', False)
 
     if ext == '.csv':
         df.to_csv(full_path, index=index_option, **kwargs)
     elif ext in ['.xlsx', '.xls']:
         df.to_excel(full_path, index=index_option, **kwargs)
+    elif ext in ['.pickle', '.pkl']:
+        df.to_pickle(full_path)
     else:
-        raise ValueError(f"Unsupported file extension: {ext}. Use .csv, .xlsx, or .xls")
-    
+        raise ValueError(f"Unsupported file extension: {ext}. Use .csv, .xlsx, .xls, or .pickle")
+
     print(f"✅ Data saved to: {full_path}")
+
+def load_data(path_with_name: str, **kwargs):
+    """
+    Loads a Pandas DataFrame from CSV, Excel, or pickle — the counterpart
+    of `save_data`.
+
+    Args:
+        path_with_name (str): The path and filename to read (e.g.,
+            "data/results.csv", "data/results.xlsx", "data/results.pickle").
+            The extension selects the format.
+        **kwargs: Additional arguments passed to `pd.read_csv`/`pd.read_excel`
+            (ignored for `.pickle`/`.pkl`, which use `pd.read_pickle`).
+
+    Returns:
+        pd.DataFrame: The loaded data.
+
+    Raises:
+        ValueError: if the extension is not one of .csv, .xlsx, .xls,
+            .pickle, .pkl.
+    """
+    import pandas as pd
+    from pathlib import Path
+
+    full_path = Path(path_with_name)
+    ext = full_path.suffix.lower()
+
+    print(f"Loading {full_path}")
+    if ext == '.csv':
+        return pd.read_csv(full_path, **kwargs)
+    elif ext in ['.xlsx', '.xls']:
+        return pd.read_excel(full_path, **kwargs)
+    elif ext in ['.pickle', '.pkl']:
+        return pd.read_pickle(full_path)
+    else:
+        raise ValueError(f"Unsupported file extension: {ext}. Use .csv, .xlsx, .xls, or .pickle")
 
 def save_text(path_with_name: str, text: str, encoding: str = "utf-8"):
     """
@@ -231,7 +273,6 @@ import shutil
 import sys
 import argparse
 from pathlib import Path
-import pyphyschemtools
 
 def get_qc_examples(suite=None):
     """
@@ -263,7 +304,7 @@ def get_qc_examples(suite=None):
         return
 
     # 3. Path Logic
-    pkg_root = Path(pyphyschemtools.__file__).parent
+    pkg_root = Path(__file__).resolve().parent
     archive_name = f"tools4{suite_upper}-Examples.tar.bz2"
     source = pkg_root / "data_examples" / "QCCorner" / archive_name
     

@@ -33,6 +33,8 @@ String = "\n\033[91m\033[1mWhich command?\033[0m\n\
 9. pip-check --hide-unchange\n\
 \033[32m10. pip-check --hide-unchanged --show-updated\033[0m\n\
 \033[32m11. pip-check --hide-unchanged --not-required --show-update\033[0m\n\
+\033[1m# show detailed info about one installed package (version, location, dependencies...)\033[0m\n\
+\033[32m12. pip show package-name\033[0m\n\
 \033[1m# install a new package\033[0m\n\
 \033[32m15. pip install package-name\033[0m\n\
 \033[1m# uninstall a package\033[0m\n\
@@ -186,6 +188,10 @@ def run(python_folder=None):
     
         if choice == "11":
             pipCom = f"{pyAct}pip-check --hide-unchanged --not-required --show-update"
+
+        if choice == "12":
+            package_name = input("copy/paste the name of the package you want details about: ")
+            pipCom = f"{pyAct}pip show {package_name}"
     
         if choice == "15":
             package_names = input("copy/paste the name of the package(s) you want to install (x = cancel operation): ")

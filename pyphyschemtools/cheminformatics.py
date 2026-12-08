@@ -28,24 +28,37 @@ class easy_rdkit():
         lang (str): Language for headers and messages of the Lewis analyzis("En" (default) or "Fr"). 
     """
 
-    def __init__(self,smiles, canonical=True, lang="En"):
-        from rdkit import Chem
+    @staticmethod
+    def canonicalize_smiles(smiles):
+        """
+        Converts a SMILES string to its canonical, isomeric RDKit form.
 
-        self.cid = None
+        Args:
+            smiles (str): A (possibly non-canonical) SMILES string.
 
-        self._descriptors_cache = None
-        
+        Returns:
+            str: The canonical isomeric SMILES.
+
+        Raises:
+            ValueError: if `smiles` cannot be parsed by RDKit.
+        """
         mol = Chem.MolFromSmiles(smiles)
         if mol is None:
             raise ValueError(f"Invalid SMILES string: {smiles}")
-            
+        return Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
+
+    def __init__(self, smiles, canonical=True, lang="En"):
+        self.cid = None
+        self._descriptors_cache = None
+
         if canonical:
-            # Generate canonical isomeric SMILES
-            self.smiles = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
-            # Re-load the molecule from the canonical SMILES to sync atom indices
+            self.smiles = self.canonicalize_smiles(smiles)
             self.mol = Chem.MolFromSmiles(self.smiles)
         else:
-            self.mol=mol
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is None:
+                raise ValueError(f"Invalid SMILES string: {smiles}")
+            self.mol = mol
             self.smiles = smiles
         self.lang = lang.lower().capitalize()
     
@@ -982,3 +995,395 @@ class easy_rdkit():
         
         # display in Jupyter
         return SVG(drawer.GetDrawingText())
+
+
+############################################################
+#                       tokenization
+############################################################
+import re
+import numpy as np
+import matplotlib.pyplot as plt
+from rdkit.Chem import PandasTools
+from IPython.display import display
+from rdkit.Chem.Draw import IPythonConsole
+import pickle
+
+def smiles_to_image(smiles):
+    """
+    Quick raster (PIL) depiction of a SMILES string, with RDKit's default
+    renderer — no annotations, no size control. For anything more than a
+    quick visual check, prefer `easy_rdkit.show_mol()`.
+
+    Args:
+        smiles (str): A SMILES string.
+
+    Returns:
+        PIL.Image.Image: The rendered molecule.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    return Draw.MolToImage(mol)
+
+class tokenization:
+    """
+    Builds an atom-level tokenizer and one-hot ("pixel") encoder for a
+    dataset of SMILES strings read from a delimited text file.
+
+    On construction, reads the file into a DataFrame, canonicalizes every
+    SMILES, tokenizes each one at the atom level (see
+    `atomLevelTokenization`), builds the token vocabulary, and encodes
+    every molecule as a one-hot matrix ready to feed to a neural network
+    (e.g. the SMILES autoencoder/VAE in this notebook).
+
+    Attributes:
+        df (pd.DataFrame): One row per molecule, with the original SMILES,
+            its canonical form, its token list (`smiles2Tokens`), its
+            one-hot encoding (`pixels`), and an RDKit molecule column
+            (`ROMol`) added by PandasTools for inline display.
+        dictionary (list): The vocabulary — every distinct token seen
+            across the dataset, in first-encountered order. Index in this
+            list = one-hot column index (NOT a dict: use
+            `dict(enumerate(dictionary))` to get an index->token mapping).
+        longestWord (list): The token list of the longest-tokenized SMILES
+            in the dataset; its length sets the padded sequence length.
+        tokenSize (tuple): (len(longestWord), len(dictionary)) — the
+            (sequence_length, vocabulary_size) shape of one `pixels` matrix.
+
+    Args:
+        smilesFile (str): Path to the delimited text file to read.
+        separator (str): Column separator for `pandas.read_csv`. Default '\\t'.
+        smilesHeader (str): Name of the column holding the raw SMILES.
+            Default 'Smiles'.
+        reduceNumberOfMolTo (int, optional): If given, randomly subsamples
+            the file down to this many molecules before any processing.
+        random_state (int, optional): Seed for the subsampling above, for
+            reproducibility across runs. Default None (different sample
+            each run).            
+        debug (bool): If True, prints the per-token frequency table and
+            each molecule's token list as they are computed. Default False.
+
+    Side effects:
+        Displays `self.df` twice in the notebook (before and after adding
+        the RDKit molecule column), and prints the vocabulary/longest-word
+        summary — this class is built for interactive/notebook use, not
+        silent/headless use.
+    """
+
+    def __init__(self,
+                 smilesFile, separator='\t',
+                 smilesHeader='Smiles',
+                 reduceNumberOfMolTo=None,
+                 random_state=None,
+                 debug=False,
+                 ):
+        self.df = pd.read_csv(smilesFile, sep=separator)
+        if reduceNumberOfMolTo is not None:
+            self.df = self.df.sample(n=reduceNumberOfMolTo, random_state=random_state)
+            msg = f', reduced to {reduceNumberOfMolTo} samples'
+        else:
+            msg = ''
+        centerTitle(f"Reading the {smilesFile} file" + msg)
+        smilesHeaderCan = "Canonicalized " + smilesHeader
+        self.df[smilesHeaderCan] = self.df[smilesHeader].apply(easy_rdkit.canonicalize_smiles)
+        display(self.df)
+        self.smiles2AtomLevelTokens(smilesHeader, debug)
+        self.atomicLevelTokens2Pixels()
+        PandasTools.AddMoleculeColumnToFrame(self.df, smilesCol=smilesHeaderCan)
+        PandasTools.RenderImagesInAllDataFrames(True)
+        display(self.df)
+
+    @staticmethod
+    def atomLevelTokenization(data, with_begin_and_end=True):
+        """
+        Tokenizes a single SMILES string at the atom level.
+
+        Splits `data` so that bracket atoms (e.g. "[C@@H]", "[NH+]"),
+        two-digit ring-closure labels (e.g. "%12"), and a fixed set of
+        two-letter element symbols (He, Li, Be, Ne, Na, Mg, Al, Si, Cl,
+        Br, At) are each kept as a single token; everything else (single-
+        letter atoms, bonds, parentheses, single-digit ring closures) is
+        split one character at a time. The three regexes are applied in
+        a fixed order (brackets, then 2-digit ring numbers, then 2-letter
+        symbols) so each protects its matches before the next splits the
+        remainder.
+
+        Args:
+            data (str): A SMILES string (canonical or not).
+            with_begin_and_end (bool): If True, wraps the token list with
+                "^" (start) and "$" (end) markers. Default True.
+
+        Returns:
+            list[str]: The token sequence for `data`.
+        """
+        REGEXPS = {
+            "brackets": re.compile(r"(\[[^\]]*\])"),
+            "2_ring_nums": re.compile(r"(%\d{2})"),
+            "2char_symbols": re.compile(r"(He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Br|At)")
+        }
+        REGEXP_ORDER = ["brackets", "2_ring_nums", "2char_symbols"]
+
+        def split_by(data, regexps):
+            if not regexps:
+                return list(data)
+            regexp = REGEXPS[regexps[0]]
+            splitted = regexp.split(data)
+            tokens = []
+            for i, split in enumerate(splitted):
+                if i % 2 == 0:
+                    tokens += split_by(split, regexps[1:])
+                else:
+                    tokens.append(split)
+            return tokens
+
+        tokens = split_by(data, REGEXP_ORDER)
+        if with_begin_and_end:
+            tokens = ["^"] + tokens + ["$"]
+        return tokens
+
+    def smiles2AtomLevelTokens(self, NameOfSmilesColumn, debug=False):
+        """
+        Tokenizes every SMILES in `self.df[NameOfSmilesColumn]` and builds
+        the vocabulary (`self.dictionary`) and `self.longestWord`.
+
+        Args:
+            NameOfSmilesColumn (str): Column of `self.df` holding the
+                SMILES strings to tokenize (begin/end markers are NOT
+                added here: `with_begin_and_end=False` is used).
+            debug (bool): If True, prints each SMILES with its token list,
+                then the per-token frequency table. Default False.
+
+        Side effects:
+            Sets `self.df['smiles2Tokens']` (list of token lists),
+            `self.dictionary` (vocabulary, as a list — see class
+            docstring), and `self.longestWord` (token list of the longest
+            entry). Prints the vocabulary and longest-word summary.
+
+        Returns:
+            None.
+        """
+        smiles2TokensList = []
+        if debug:
+            centertxt("Tokens for each SMILES", size=14, weight='bold', bgc="#82c3c3", fgc="black")
+        for i, smiles in enumerate(self.df[NameOfSmilesColumn]):
+            smiles_tokeniser = self.atomLevelTokenization(smiles, with_begin_and_end=False)
+            smiles2TokensList = smiles2TokensList + [smiles_tokeniser]
+            if debug:
+                print(f"{smiles}, {smiles2TokensList[i]}")
+
+        centertxt("Smiles to atom-level tokens", size=14, weight='bold', bgc="#82c3c3", fgc="black")
+        counter = {}
+        longestWord = ""
+        maxLength = 0
+
+        for sentence in smiles2TokensList:
+            for charactr in sentence:
+                if charactr in counter:
+                    counter[charactr] += 1
+                else:
+                    counter[charactr] = 1
+            if len(sentence) > maxLength:
+                maxLength = len(sentence)
+                longestWord = sentence
+                nUniqueTokens = len(np.unique(np.array(sentence)))
+
+        dictionary = list(counter.keys())
+
+        if debug:
+            for charactr, nombre in counter.items():
+                print(f"there is/are {nombre:4d} '{charactr}'...")
+            print("... in the database")
+            print("------------------------")
+            print(f"Total = {len(counter)} tokens")
+            print("------------------------")
+
+        print("dictionary :", dictionary)
+        print()
+        print(f"the longuest word is made of {maxLength} tokens, built on {nUniqueTokens} unique tokens:{fg.BLUE}{longestWord}{hl.OFF}")
+        self.df['smiles2Tokens'] = smiles2TokensList
+        self.dictionary = dictionary
+        self.longestWord = longestWord
+
+    def atomicLevelTokens2Pixels(self):
+        """
+        Encodes every molecule's token list as a one-hot "pixel" matrix.
+
+        For each entry in `self.df['smiles2Tokens']`, builds a matrix of
+        shape `(len(self.longestWord), len(self.dictionary))`: row i has a
+        single 1 in the column corresponding to the token at position i
+        (rows past the molecule's own length stay all-zero, i.e. padding
+        — see the [D.4] VAE nutshell for why this specific tokenizer has
+        no dedicated padding symbol and what that implies downstream).
+
+        Side effects:
+            Sets `self.df['pixels']` (one matrix per molecule) and
+            `self.tokenSize = (len(longestWord), len(dictionary))`.
+
+        Returns:
+            None.
+        """
+        centertxt("Tokenized smiles transformed into pixelized images", size=14, weight='bold', bgc="#82c3c3", fgc="black")
+        dictLength = len(self.dictionary)
+        index_dict = {charactr: idx for idx, charactr in enumerate(self.dictionary)}
+        pixels = []
+        for token in self.df["smiles2Tokens"]:
+            pixelI = np.zeros((len(self.longestWord), dictLength), dtype=int)
+            for i, charactr in enumerate(token):
+                if charactr in index_dict:
+                    pixelI[i, index_dict[charactr]] = 1
+            pixels.append(np.array(pixelI))
+        self.df['pixels'] = pixels
+        self.tokenSize = (len(self.longestWord), len(self.dictionary))
+
+    def plot1pixelizedSmile(self, imgIndex, smilesHeader='Smiles', printMsg=False):
+        """
+        Displays the one-hot "pixel" matrix of a single molecule as an image.
+
+        Args:
+            imgIndex (int): Row index (into `self.df`) of the molecule to plot.
+            smilesHeader (str): Base name of the SMILES column (the
+                canonical column "Canonicalized " + smilesHeader is used
+                for the printed caption). Default 'Smiles'.
+            printMsg (bool): If True, also prints the canonical SMILES,
+                its token list, and displays the RDKit molecule drawing
+                before the pixel plot. Default False.
+
+        Returns:
+            None. Displays a matplotlib figure as a side effect, with
+            dictionary tokens on the x-axis and sequence positions on the
+            y-axis.
+        """
+        smilesHeaderCan = "Canonicalized " + smilesHeader
+        if printMsg:
+            centertxt(f"{self.df[smilesHeaderCan].iloc[imgIndex]}", size=14, weight='bold', bgc="#82c3c3", fgc="black")
+            print(f"tokenized smile = {self.df['smiles2Tokens'].iloc[imgIndex]}")
+            display(self.df['ROMol'].iloc[imgIndex])
+        cm2i = 1 / 2.54
+        img = self.df['pixels'].iloc[imgIndex]
+        _ = plt.figure(figsize=(0.4 * cm2i * len(self.dictionary), 0.4 * cm2i * len(self.longestWord)))
+        _ = plt.imshow(img, cmap='binary', interpolation="nearest", vmin=0.0, vmax=1.0)
+        _ = plt.axis('on')
+        xpos = np.r_[:len(self.dictionary)]
+        ypos = np.r_[:len(self.df["smiles2Tokens"].iloc[imgIndex])]
+        _ = plt.xticks(xpos, self.dictionary, rotation=270, size=9)
+        _ = plt.yticks(ypos, self.df["smiles2Tokens"].iloc[imgIndex], rotation=0, size=9)
+        _ = plt.xlabel("Token in the vocabulary (dictionary)")
+        _ = plt.ylabel("Token position in this SMILES")
+        _ = plt.title(f"One-hot encoding of {self.df[smilesHeaderCan].iloc[imgIndex]}")
+        _ = plt.show()
+
+    def pickle(self, fileWithPathway):
+        """
+        Serializes this tokenization instance to disk (pickle, highest protocol).
+
+        Args:
+            fileWithPathway (str): Destination file path.
+
+        Returns:
+            None.
+        """
+        with open(fileWithPathway, 'wb') as f:
+            pickle.dump(self, f, pickle.HIGHEST_PROTOCOL)
+
+    @staticmethod
+    def unpickle(fileWithPathway):
+        """
+        Loads a previously pickled `tokenization` instance from disk.
+
+        Args:
+            fileWithPathway (str): Path to a file written by `.pickle()`.
+
+        Returns:
+            tokenization: The restored instance.
+        """
+        with open(fileWithPathway, 'rb') as f:
+            return pickle.load(f)
+
+    def compare_reconstruction(self, encoderModel, edModel, index, imgDataset, smilesList,
+                                indexMol, saveFig=False, IMAGES_PATH="."):
+        """
+        Displays, side by side, a molecule's depiction, its one-hot token
+        encoding, its latent-space representation, and the autoencoder's
+        reconstructed token encoding.
+
+        Args:
+            encoderModel (keras.Model): Encoder half of the autoencoder,
+                mapping a one-hot token matrix to its latent representation.
+            edModel (keras.Model): Full encoder+decoder model, mapping a
+                one-hot token matrix to its reconstruction.
+            index (array-like): Row indices (into `self.df`) of the subset
+                `imgDataset`/`smilesList` were built from — e.g. a test-set
+                split's original indices.
+            imgDataset (np.ndarray): One-hot token matrices for that subset,
+                shape (n_samples, len(self.longestWord), len(self.dictionary)).
+            smilesList (list[str]): Canonical SMILES for that same subset,
+                same order as `imgDataset`.
+            indexMol (int): Position, within `imgDataset`/`smilesList`, of
+                the molecule to display (clamped to the last valid index if
+                out of range, with a warning).
+            saveFig (bool): If True, saves the figure via `core.save_fig`
+                under `IMAGES_PATH/tokenization_autoencoder`. Default False.
+            IMAGES_PATH (str): Folder the figure is saved to, if `saveFig`.
+                Default ".".
+
+        Returns:
+            None. Displays a 4-panel matplotlib figure as a side effect.
+        """
+        from scipy import ndimage
+        from .ML import normalizeImage2
+        from .core import save_fig
+
+        cm2i = 1 / 2.54
+        plt.rc('font', size=12)
+        plt.rc('axes', labelsize=10, titlesize=12)
+        plt.rc('legend', fontsize=12)
+        plt.rc('xtick', labelsize=10)
+        plt.rc('ytick', labelsize=10)
+        plt.figure(figsize=(4 * 0.4 * cm2i * len(self.dictionary), 0.4 * cm2i * len(self.longestWord)))
+
+        if indexMol > imgDataset.shape[0] - 1:
+            print(f"Dataset size = {imgDataset.shape[0]}. Cannot plot {indexMol}th image")
+            print(f"Plot automatically setup to {imgDataset.shape[0]-1}")
+            indexMol = imgDataset.shape[0] - 1
+
+        print(f"Index of the molecule = {index[indexMol]}")
+        print(self.df["Canonicalized Smiles"][index[indexMol]])
+        selectedImg = imgDataset[indexMol]
+        print(selectedImg.shape)
+        selectedImg4prediction = selectedImg.reshape(1, len(self.longestWord), len(self.dictionary))
+        reconstrucedImg = edModel.predict(selectedImg4prediction)
+        reconstrucedImg = normalizeImage2(reconstrucedImg)
+        reconstrucedImg = reconstrucedImg.reshape(len(self.longestWord), len(self.dictionary))
+        LatentSpaceRepresentation = encoderModel.predict(selectedImg4prediction)
+        selectedSmiles = smilesList[indexMol]
+
+        plt.subplot(1, 4, 1)
+        mol_img = smiles_to_image(selectedSmiles)
+        plt.imshow(mol_img)
+        plt.axis('off')
+
+        plt.subplot(1, 4, 2)
+        plt.imshow(selectedImg, cmap='binary', interpolation="nearest", vmin=0.0, vmax=1.0)
+        plt.axis('on')
+        xpos = np.r_[:len(self.dictionary)]
+        ypos = np.r_[:len(self.df["smiles2Tokens"].loc[index[indexMol]])]
+        plt.xticks(xpos, self.dictionary, rotation=270, size=9)
+        plt.yticks(ypos, self.df["smiles2Tokens"].loc[index[indexMol]], rotation=0, size=9)
+
+        plt.subplot(1, 4, 3)
+        rotatedLSR = ndimage.rotate(LatentSpaceRepresentation, 90)
+        plt.imshow(rotatedLSR, cmap='binary', interpolation="nearest")
+        plt.yticks([])
+        plt.xticks([])
+        plt.axis('on')
+
+        plt.subplot(1, 4, 4)
+        plt.imshow(reconstrucedImg, cmap='binary', interpolation="nearest", vmin=0.0, vmax=1.0)
+        plt.axis('on')
+        xpos = np.r_[:len(self.dictionary)]
+        ypos = np.r_[:len(self.df["smiles2Tokens"].loc[index[indexMol]])]
+        plt.xticks(xpos, self.dictionary, rotation=270, size=9)
+        plt.yticks(ypos, self.df["smiles2Tokens"].loc[index[indexMol]], rotation=0, size=9)
+
+        plt.subplots_adjust(wspace=0.2, hspace=0.5)
+        if saveFig:
+            save_fig(str(Path(IMAGES_PATH) / "tokenization_autoencoder.png"))
+        plt.show()

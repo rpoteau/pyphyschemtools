@@ -12,6 +12,41 @@
 
 # Changelog pyphyschemtools
 
+## [0.12.10] - 2026-12-05 "ML"
+
+### Added
+- **New command `add_labels_styles`** (`pyphyschemtools.utils`): labels and
+  frames the styled boxes of a notebook (intro, rq, ex, app, sol, hint, and
+  their English variants). Each box gets a coloured header and a frame, a thin
+  left band and a pale background, written as HTML tables in the markdown, so
+  that it renders identically in Jupyter and in Google Colab. Idempotent;
+  colours set in the `FRAMES` dictionary. Supersedes the former `add_labels`
+  script.
+- **`visualID.css`**: the boxes handled by `add_labels_styles` no longer carry
+  their own CSS header, background or border (they would duplicate the label
+  and the frame); table cells inside them are left-aligned in JupyterLab. Fixed
+  an invalid colour (`##37665f`) and a font selector that matched nothing.
+
+## [0.12.10] - 2026-12-05 "ML"
+
+### Added
+- **`ML.py`**:
+  - `plotModel(model, model_id, MODELS_PATH=".", fig_extension="png", resolution=300, show_shapes=True, show_layer_names=True, show_layer_activations=True, display_width=10.0)`: saves a Keras model architecture diagram (via `tensorflow.keras.utils.plot_model`) to `MODELS_PATH/{model_id}.{fig_extension}`, creating the folder if needed, and displays it inline sized to the image's own aspect ratio. Returns the `Path` of the saved file.
+  - `normalizeImage(img, threshold=0.3)` and `normalizeImage2(img, threshold=0.2)`, moved here from notebook code: both binarize a decoder's raw, continuous output into a one-hot-like matrix so it can be compared to/displayed like the original tokenized input. `normalizeImage` thresholds every pixel independently; `normalizeImage2` instead keeps, on each row, only the single highest-valued pixel (if it clears the threshold).
+  - `saveModel(model, model_id, MODELS_PATH=".", model_extension="keras")`, moved here from notebook code: saves a Keras model, creating `MODELS_PATH` if needed (the original notebook version did not). Returns the saved `Path`.
+  - `plotEpochs(history, metrics)`, moved here from notebook code: plots Keras training curves (loss, then each entry of `metrics`), train vs. validation, with the y-axis auto-scaled from the last two-thirds of training.
+- **New `tokenization` class in `cheminformatics.py`**: builds an atom-level SMILES tokenizer and one-hot ("pixel") encoder for a dataset read from a delimited text file. Splits SMILES at the atom level (bracket atoms, `%nn` two-digit ring closures, and a fixed set of two-letter element symbols kept whole; everything else split character by character), builds the token vocabulary (`dictionary`), and encodes each molecule as a one-hot matrix (`pixels`) ready to feed to a neural network (e.g. a SMILES autoencoder/VAE). Includes:
+  - `plot1pixelizedSmile()` for visual inspection of one molecule's encoding (x-axis: token vocabulary; y-axis: token sequence of that SMILES; labeled axes and a title naming the molecule).
+  - `compare_reconstruction()` (replacing the former free function `compareReconstructionsWithOriginalTokens`): a 4-panel figure comparing, for one molecule, its RDKit drawing, its original one-hot encoding, its latent-space representation, and the autoencoder/VAE's reconstructed one-hot output.
+  - `pickle()`/`unpickle()` for serialization.
+- **`cheminformatics.py`**: `smiles_to_image(smiles)`, a small helper turning a SMILES string directly into an RDKit-rendered image (`Draw.MolToImage`), used by `tokenization.compare_reconstruction()` and available standalone.
+- **`core.py`**: `load_data(path_with_name, **kwargs)`, the counterpart of `save_data` — loads a DataFrame from `.csv`, `.xlsx`/`.xls`, or `.pickle`/`.pkl`, selected from the file extension.
+
+### Changed
+- **`easy_rdkit`, in `cheminformatics.py`**: SMILES canonicalization, previously inlined in `__init__`, is now a reusable `@staticmethod` `canonicalize_smiles(smiles)` (raises `ValueError` on an invalid SMILES, same behavior as before). `__init__` now calls it internally; it is also used by the new `tokenization` class to canonicalize its input dataset.
+- **`core.py`**: `save_data` now also accepts `.pickle`/`.pkl` (via `df.to_pickle`), in addition to `.csv` and `.xlsx`/`.xls`.
+- **`__init__.py`**: `load_data` and `save_text` added to the `.core` fast-import line and to `_EXPLICIT_EXPORTS`, so `from pyphyschemtools import load_data` (and `save_text`) resolve directly rather than falling through the lazy `__getattr__` loader — which doesn't scan `.core` and would otherwise raise.
+- 
 ## [0.12.9] - 2026-11-22 "core/save_fig"
 
 ### Fixed

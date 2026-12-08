@@ -1,6 +1,6 @@
 [project]
 name = "pyphyschemtools"
-version = "0.12.10"
+version = "0.12.11"
 description = "A comprehensive Python toolbox for physical chemistry and cheminformatics"
 authors = [{name = "Romuald POTEAU, LPCNO", email = "romuald.poteau@utoulouse.fr"}]
 readme = "README.md"
@@ -114,3 +114,6 @@ selectLOBSTER = "pyphyschemtools.quantumChem_corner.wrappers:select_lobster"
 
 # pip management
 pipManagement = "pyphyschemtools.utils.pipManagement:run"
+
+# notebook formatting: labels and frames of the styled boxes
+add_labels_styles = "pyphyschemtools.utils.add_labels_styles:main"

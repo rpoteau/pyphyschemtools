@@ -6,7 +6,7 @@ h1, h2, h3, h4, h5, h6 {
   font-family: Verdana, "DejaVu Sans", "Bitstream Vera Sans", Geneva, sans-serif;
   font-weight: bold;
 }
-body, intro, introE, introT, rq, rqE, rqT, ex, exE, app, appE, sol, todo, hint, hintE, figure  {
+body, figure  {
   font-family: Verdana, "DejaVu Sans", "Bitstream Vera Sans", Geneva, sans-serif;
   font-weight: 400;
   font-size: 12px;
@@ -46,6 +46,45 @@ h5 {
   background: #ffffff;
   text-align: left;
 }
+/* ------------------------------------------------------------------------
+   Boxes labelled and framed by add_labels_styles (intro, introE, rq, rqE,
+   ex, exE, app, appE, sol, solE, hint, hintE).
+   Their header (coloured table) and their frame (left band + pale
+   background, also a table) are written INTO the markdown by the script, so
+   that they show up identically in Jupyter and in Google Colab. The CSS must
+   therefore add nothing of its own: no ::before header (it would duplicate
+   the label), no background, no border.
+   ------------------------------------------------------------------------ */
+.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE {
+    background: none;
+    border: none;
+    padding: 0;
+    margin: 0.3em 0;
+}
+/* JupyterLab right-aligns table cells and centres tables in markdown:
+   inside the boxes, cells are text, not numbers */
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE) table {
+    width: 100%;
+    margin: 0;
+    border: none;
+    border-collapse: collapse;
+}
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE) td {
+    text-align: left;
+    vertical-align: top;
+    border: none;
+}
+/* but the tables that the CONTENT itself contains (maths/code tables...)
+   keep a normal look */
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE) td table {
+    width: auto;
+    margin: 0.5em 0;
+}
+
+/* ------------------------------------------------------------------------
+   Boxes NOT handled by add_labels_styles: still styled by the CSS only
+   (invisible as such on Colab)
+   ------------------------------------------------------------------------ */
 .introT::before {    
     content: attr(title);
     background-color: #cecece;
@@ -60,53 +99,6 @@ h5 {
     background-color: #cecece80;
     border-color: #969696;
     border-left: 5px solid #969696;
-    padding: 0.5em;
-}
-.intro {    
-    background-color: #cecece80;
-    border-color: #969696;
-    border-left: 5px solid #969696;
-    padding: 0.5em;
-}
-.introE {    
-    background-color: #cecece80;
-    border-color: #969696;
-    border-left: 5px solid #969696;
-    padding: 0.5em;
-    color : #117996;
-}
-.rq::before {    
-    background-color: #fcd3d3;
-    color: #ff0000;
-    content:"Remarque. ";
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-}
-.rq {    
-    background-color: #fcf2f2;
-    border-color: #dFb5b4;
-    border-left: 5px solid #dfb5b4;
-    padding: 0.5em;
-}
-.rqE::before {    
-    background-color: #fcd3d3;
-    color: #ff0000;
-    content:"Pay attention. ";
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-}
-.rqE {    
-    background-color: #fcd3d380;
-    border-color: #dFb5b4;
-    border-left: 5px solid #dfb5b4;
     padding: 0.5em;
 }
 .rqT::before {    
@@ -125,148 +117,6 @@ h5 {
     border-color: #dFb5b4;
     border-left: 5px solid #dfb5b4;
     padding: 0.5em;
-}
-.exold {    
-    background-color: #b2dbea80;
-    border-color: #0055ff;
-    border-left: 10px solid #0055ff;
-    padding: 0.5em;
-}
-.ex {    
-    background-color: #d8edf4;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-}
-.ex::before {
-    background-color: #b2dbea;
-    content:"Exercice. " attr(title);
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-}
-.exE {    
-    background-color: #d8edf4;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-    color : #117996;
-}
-.exE::before {
-    background-color: #b2dbea;
-    content:"Exercise. " attr(title);
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-    color : #117996;
-}
-.hint {    
-    background-color: #dede6f80;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-    color : ##37665f;
-}
-.hint::before {
-    background-color: #dede6f;
-    content:"Indice(s). " attr(title);
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-    color : ##37665f;
-}
-.hintE {    
-    background-color: #dede6f80;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-    color : ##37665f;
-}
-.hintE::before {
-    background-color: #dede6f;
-    content:"Hint(s). " attr(title);
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-    color : ##37665f;
-}
-.app {    
-    background-color: #b2dbea80;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-}
-.app::before {
-    background-color: #b2dbea;
-    content:"Application. ";
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-}
-.appE {    
-    background-color: #b2dbea80;
-    padding: 0.5em;
-    padding-top: 0em;
-    color : #117996;
-    position:relative;
-}
-.appE::before {
-    background-color: #b2dbea;
-    content:"Application";
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    color : #117996;
-    display: block;
-}
-.sol {    
-    background-color: #bbeab880;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-}
-.sol::before {
-    background-color: #bbeab8;
-    content:"Solution. ";
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
-}
-.solE {    
-    background-color: #bbeab880;
-    padding: 0.5em;
-    padding-top: 0em;
-    position:relative;
-}
-.solE::before {
-    background-color: #bbeab8;
-    content:"Answer. ";
-    margin-left:-0.5em;
-    margin-right:-0.5em;
-    padding-left:0.5em;
-    padding-right:0.5em;
-    font-weight: 600;
-    display: block;
 }
 .com {    
     background-color: #ffff7f80;

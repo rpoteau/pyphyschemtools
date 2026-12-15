@@ -48,14 +48,14 @@ h5 {
 }
 /* ------------------------------------------------------------------------
    Boxes labelled and framed by add_labels_styles (intro, introE, rq, rqE,
-   ex, exE, app, appE, sol, solE, hint, hintE).
-   Their header (coloured table) and their frame (left band + pale
-   background, also a table) are written INTO the markdown by the script, so
+   ex, exE, app, appE, sol, solE, hint, hintE), and "empty": framed, no label.
+   Their header and their frame (left band + pale background) are written
+   INTO the markdown by the script, as a single table, so
    that they show up identically in Jupyter and in Google Colab. The CSS must
    therefore add nothing of its own: no ::before header (it would duplicate
    the label), no background, no border.
    ------------------------------------------------------------------------ */
-.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE {
+.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE, .empty {
     background: none;
     border: none;
     padding: 0;
@@ -63,20 +63,27 @@ h5 {
 }
 /* JupyterLab right-aligns table cells and centres tables in markdown:
    inside the boxes, cells are text, not numbers */
-:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE) table {
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE, .empty) table {
+    table-layout: auto;   /* JupyterLab uses fixed: the band would take half the width */
     width: 100%;
     margin: 0;
     border: none;
     border-collapse: collapse;
 }
-:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE) td {
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE, .empty) td {
     text-align: left;
     vertical-align: top;
     border: none;
+    /* JupyterLab sets line-height: normal in table cells, which is very compact:
+       back to the line spacing of ordinary markdown text */
+    line-height: var(--jp-content-line-height, 1.6);
+}
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE, .empty) td p {
+    margin: 0.6em 0;
 }
 /* but the tables that the CONTENT itself contains (maths/code tables...)
    keep a normal look */
-:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE) td table {
+:is(.intro, .introE, .rq, .rqE, .ex, .exE, .app, .appE, .sol, .solE, .hint, .hintE, .empty) td table {
     width: auto;
     margin: 0.5em 0;
 }

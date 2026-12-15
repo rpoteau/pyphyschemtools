@@ -14,25 +14,28 @@ Other attributes (style=, id=...) and multiple classes are handled.
   - a former label listed in LEGACY (e.g. after a label was renamed) is also
     REPLACED by the current version, instead of being left in place;
 
-Also numbers section headings (## to ######) with a [A], [A.1], [A.1.1],
-[A.1.1.a], [A.1.1.a.i] scheme (uppercase letter, numeric, numeric, lowercase
-letter, lowercase roman). An existing [...] label at the start of a heading
-is replaced, not duplicated, so the script is safe to re-run after sections
-are reordered, added or removed.
+Also numbers section headings (## to ######) with an A., A.1., A.1.1.,
+A.1.1.a., A.1.1.a.i. scheme (uppercase letter, numeric, numeric, lowercase
+letter, lowercase roman), followed by the title: "#### B.5.2. Implementation".
+No brackets, which would be confused with concentrations ([B]). An existing
+number at the start of a heading, in this format or in the former bracketed
+one ([B.5.2]), is replaced, not duplicated, so the script is safe to re-run
+after sections are reordered, added or removed.
 
 <div class="ex"> and <div class="exE"> blocks (exercises) share a single
-counter numbered [A.1], [A.2]... reset to 1 at each new top-level (##)
+counter numbered A.1, A.2... reset to 1 at each new top-level (##)
 section. Their label is computed, not fixed, and is inserted/replaced the
 same way as the other labels.
 
 The CONTENT of each labelled box (everything between the label and </div>) is
-then framed, for the same reason: a two-cell table, a thin coloured band on
-the left and a pale background on the right, in the colours of the label
-(see FRAMES). Colab keeps the bgcolor of table cells, not the CSS, so the box
+then framed, for the same reason. Label and content form a single table, so
+that no gap can appear between them: the label on a first row, then a thin
+coloured band on the left and a pale background on the right, in the colours
+of the label (see FRAMES). Colab keeps the bgcolor of table cells, not the CSS, so the box
 stays identifiable there. An existing frame is recognised and replaced, never
 nested, so re-running the script changes nothing; changing a colour in FRAMES
-and re-running updates every box. A box containing another <div> is left
-unframed and reported.
+and re-running updates every box. A box may contain other <div> (a centred
+image with its caption...): its end is found by counting them.
 
 At the end of the run, every <div class="..."> whose class is covered by no
 label rule (rqT, introT, a typo...) is reported with its occurrence count and,
@@ -80,17 +83,36 @@ FRAMES = {
     "sol":    ("#66bb6a", "#f3fbf2"),
     "introE": ("#9e9e9e", "#f7f7f7"),
     "intro":  ("#9e9e9e", "#f7f7f7"),
+    # frame only, no label (references, side notes...): a slightly lighter grey
+    "empty":  ("#bdbdbd", "#fafafa"),
 }
-FRAME_OPEN = ('<table width="100%" cellpadding="8" cellspacing="0"><tr>'
-              '<td bgcolor="{band}" width="6">&nbsp;</td><td bgcolor="{bg}">')
-FRAME_CLOSE = '</td></tr></table>'
-# an existing frame, at the start and at the end of a box content
-FRAME_OPEN_RE = re.compile(
-    r'^\s*<table\b[^>]*>\s*<tr>\s*<td\b[^>]*\bwidth\s*=\s*"6"[^>]*>\s*&nbsp;\s*</td>'
+# The label and the framed content form ONE table, so that no gap can appear
+# between them, whatever the CSS (or its absence):
+#   row 1: the label, over the two columns
+#   row 2: the band (narrow cell) | the content (pale background)
+# <colgroup> fixes the column widths: JupyterLab lays tables out with
+# table-layout: fixed, where widths come from the FIRST row; that row spans the
+# two columns, so without <colgroup> they would be split half and half.
+BOX_TOP = ('<table width="100%" cellpadding="8" cellspacing="0">'
+           '<colgroup><col width="6"><col></colgroup>'
+           '<tr><td colspan="2" bgcolor="{head}">{label}</td></tr>')
+BOX_MID = '<tr><td bgcolor="{band}" width="6">&nbsp;</td><td bgcolor="{bg}">'
+BOX_END = '</td></tr></table>'
+# a stand-alone label table: <table ...><tr><td bgcolor="X">LABEL</td></tr></table>
+LABEL_TD_RE = re.compile(
+    r'^\s*<table\b[^>]*>\s*<tr>\s*<td\b[^>]*?\bbgcolor\s*=\s*"([^"]*)"[^>]*>(.*?)</td>'
+    r'\s*</tr>\s*</table>[ \t]*\n?', re.S)
+# a framed box (current format): label row + band/content row, one table
+FRAMED_RE = re.compile(
+    r'^\s*<table\b[^>]*>\s*(?:<colgroup>.*?</colgroup>\s*)?<tr>\s*<td\b[^>]*\bcolspan\s*=\s*"2"[^>]*?\bbgcolor\s*=\s*"([^"]*)"[^>]*>'
+    r'(.*?)</td>\s*</tr>\s*<tr>\s*<td\b[^>]*\bwidth\s*=\s*"6"[^>]*>\s*&nbsp;\s*</td>'
+    r'\s*<td\b[^>]*>(.*)</td>\s*</tr>\s*</table>\s*$', re.S)
+# a framed box (former format, v1): label table, then a separate band/content table
+OLD_FRAME_OPEN_RE = re.compile(
+    r'^\s*<table\b[^>]*>\s*(?:<colgroup>.*?</colgroup>\s*)?<tr>\s*<td\b[^>]*\bwidth\s*=\s*"6"[^>]*>\s*&nbsp;\s*</td>'
     r'\s*<td\b[^>]*>[ \t]*\n?')
-FRAME_CLOSE_RE = re.compile(r'\n?[ \t]*</td>\s*</tr>\s*</table>\s*$')
-# the label line that opens a box (not a frame: no width="6" cell)
-LABEL_LINE_RE = re.compile(r'^\s*<table\b(?:(?!width\s*=\s*"6").)*?</table>[ \t]*\n?', re.S)
+OLD_FRAME_CLOSE_RE = re.compile(r'\n?[ \t]*</td>\s*</tr>\s*</table>\s*$')
+LABEL_TABLE = '<table width="100%" cellpadding="6"><tr><td bgcolor="{head}">{label}</td></tr></table>'
 
 # Former label texts, recognised and replaced by the current label, so that
 # renaming a label does not leave the old one behind in already-labelled boxes.
@@ -107,7 +129,7 @@ EX_LABEL_RE = re.compile(
 # Every class the script knows how to label. Anything else found in a
 # <div class="..."> is reported at the end of the run: such boxes stay silent
 # where the CSS is not loaded, which is precisely what this script avoids.
-KNOWN_CLASSES = set(LABELS) | set(EX_TEMPLATES)
+KNOWN_CLASSES = set(LABELS) | set(EX_TEMPLATES) | {"empty"}
 
 DIV_RE   = re.compile(r'<div\b[^>]*?\bclass\s*=\s*(["\'])([^"\']*)\1[^>]*>', re.I)
 TITLE_RE = re.compile(r'\btitle\s*=\s*(["\'])([^"\']*)\1', re.I)
@@ -126,19 +148,20 @@ Options:
 
 Labels currently inserted (edit the LABELS / EX_TEMPLATES dicts to change them):
 """ + "\n".join(f'  <div class="{cls}">  ->  {re.sub(r"<[^>]+>", "", lab)}' for cls, lab in LABELS.items()) + """
-  <div class="ex">/"exE">  ->  numbered, e.g. 📝 Exercice [A.1]
+  <div class="ex">/"exE">  ->  numbered, e.g. 📝 Exercice A.1
 
 Frames of the box contents (edit FRAMES): band on the left, pale background.
+  <div class="empty">  ->  frame only, no label (references, side notes...)
 
 Section numbering (## to ######):
-  ##      [A]
-  ###     [A.1]
-  ####    [A.1.1]
-  #####   [A.1.1.a]
-  ######  [A.1.1.a.i]
+  ##      A. Title
+  ###     A.1. Title
+  ####    A.1.1. Title
+  #####   A.1.1.a. Title
+  ######  A.1.1.a.i. Title
 
 Exercise numbering (<div class="ex"> / "exE">, shared counter):
-  reset to 1 at each new ## section -> [A.1], [A.2]...
+  reset to 1 at each new ## section -> A.1, A.2...
 
 Examples:
   add_labels_styles PPCL.ipynb                    # in place, with backup
@@ -169,7 +192,8 @@ def backup(path):
 # ---------------------------------------------------------------------------
 
 HEADING_RE  = re.compile(r'^(#{2,6})[ \t]+(.*)$', re.M)
-NUM_LABEL_RE = re.compile(r'^\[[^\]\n]*\]\s*')
+# an existing section number: current format (B.5.2.) or former one ([B.5.2])
+NUM_LABEL_RE = re.compile(r'^(?:\[[^\]\n]*\]|[A-Z]{1,2}(?:\.[0-9a-z]+)*\.)[ \t]+')
 
 def to_letter(n, upper=True):
     """1 -> A, 26 -> Z, 27 -> AA... (spreadsheet-style). Lowercase if upper=False."""
@@ -233,7 +257,7 @@ def number_sections_and_exercises(nb):
             if idx == 0:
                 top_letter = parts[0]
                 ex_counter = 0
-            label = "[" + ".".join(parts) + "]"
+            label = ".".join(parts) + "."
             text = NUM_LABEL_RE.sub("", text)
             n_sections += 1
             return f"{hashes} {label} {text}"
@@ -245,7 +269,7 @@ def number_sections_and_exercises(nb):
                 nonlocal ex_counter, n_exercises
                 ex_counter += 1
                 n_exercises += 1
-                num = f"[{top_letter}.{ex_counter}]"
+                num = f"{top_letter}.{ex_counter}"
                 label = EX_TEMPLATES[cls].format(num=num)
                 opening = m.group(1).rstrip("\n")
                 return opening + "\n\n" + label + "\n"
@@ -257,46 +281,100 @@ def number_sections_and_exercises(nb):
 
 # ---------------------------------------------------------------------------
 
+DIV_TOKEN_RE = re.compile(r'<div\b|</div\s*>', re.I)
+
+def _matching_close(src, start):
+    """Position of the </div> that closes the <div> opened just before start,
+    counting the <div> nested inside (a centred image with its caption...).
+    -1 if the box is not closed."""
+    depth = 1
+    for t in DIV_TOKEN_RE.finditer(src, start):
+        depth += 1 if t.group(0)[1] != "/" else -1
+        if depth == 0:
+            return t.start()
+    return -1
+
+def _boxes(src):
+    """Yields (start, end, cls, cls) for each labelled box of a markdown source:
+    src[start:end] is the inside of the box, between <div ...> and its own
+    </div>; nested <div> are allowed and stay inside the box."""
+    pos = 0
+    for m in DIV_RE.finditer(src):
+        if m.start() < pos:              # nested inside a box already yielded
+            continue
+        cls = next((k for k in m.group(2).split() if k in FRAMES), None)
+        if cls is None:
+            continue
+        close = _matching_close(src, m.end())
+        if close == -1:
+            continue
+        pos = close
+        yield m.end(), close, cls, cls
+
+def _rewrite(src, fn):
+    """Applies fn(inner, cls) to the inside of every labelled box."""
+    out, pos = [], 0
+    for start, end, cls, _ in _boxes(src):
+        if cls is None:
+            continue
+        out.append(src[pos:start] + fn(src[start:end], cls))
+        pos = end
+    out.append(src[pos:])
+    return "".join(out)
+
+def unframe(inner, cls):
+    """Framed box -> plain box (stand-alone label, then the content), so that the
+    label rules see the label exactly as they wrote it."""
+    m = FRAMED_RE.match(inner)
+    if m:
+        label = LABEL_TABLE.format(head=m.group(1), label=m.group(2).strip())
+        return "\n\n" + label + "\n\n" + m.group(3).strip("\n") + "\n\n"
+    if OLD_FRAME_OPEN_RE.match(inner):      # framed box without label ("empty")
+        body = OLD_FRAME_CLOSE_RE.sub("", OLD_FRAME_OPEN_RE.sub("", inner, count=1))
+        return "\n\n" + body.strip("\n") + "\n\n"
+    lab = LABEL_TD_RE.match(inner)
+    if lab:
+        body = inner[lab.end():]
+        if OLD_FRAME_OPEN_RE.match(body):
+            body = OLD_FRAME_CLOSE_RE.sub("", OLD_FRAME_OPEN_RE.sub("", body, count=1))
+            return "\n\n" + lab.group(0).strip() + "\n\n" + body.strip("\n") + "\n\n"
+    return inner
+
+def frame(inner, cls):
+    """Plain box -> one table: label row, then band | content."""
+    band, bg = FRAMES[cls]
+    lab = LABEL_TD_RE.match(inner)
+    if lab:
+        top = BOX_TOP.format(head=lab.group(1), label=lab.group(2).strip())
+        body = inner[lab.end():]
+    else:                                   # no label: frame only
+        top = ('<table width="100%" cellpadding="8" cellspacing="0">'
+               '<colgroup><col width="6"><col></colgroup>')
+        body = inner
+    return ("\n\n" + top + "\n" + BOX_MID.format(band=band, bg=bg) + "\n\n"
+            + body.strip("\n") + "\n\n" + BOX_END + "\n\n")
+
+def unframe_boxes(nb):
+    """First pass: removes the frames, whatever their format."""
+    for c in nb["cells"]:
+        if c["cell_type"] == "markdown":
+            c["source"] = _rewrite("".join(c["source"]), unframe).splitlines(keepends=True)
+
 def frame_boxes(nb):
-    """Wraps the content of every labelled box in the FRAMES table, replacing an
-    existing frame instead of nesting a new one. Returns (n_changed, skipped),
-    skipped being the classes of the boxes left alone because they contain
-    another <div> (the end of the box could not be found reliably)."""
-    n_changed = 0
-    skipped = Counter()
+    """Last pass: frames every labelled box. Returns (n_boxes, skipped), both
+    Counters by class."""
+    n_boxes, skipped = Counter(), Counter()
     for c in nb["cells"]:
         if c["cell_type"] != "markdown":
             continue
         src = "".join(c["source"])
-        out, pos = [], 0
-        for m in DIV_RE.finditer(src):
-            if m.start() < pos:              # inside a box already processed
-                continue
-            cls = next((k for k in m.group(2).split() if k in FRAMES), None)
+        for _, _, cls, raw_cls in _boxes(src):
             if cls is None:
-                continue
-            close = src.find("</div>", m.end())
-            if close == -1:
-                continue
-            inner = src[m.end():close]
-            if "<div" in inner:
-                skipped[cls] += 1
-                continue
-            label = LABEL_LINE_RE.match(inner)
-            head = label.group(0) if label else ""
-            body = inner[len(head):]
-            body = FRAME_CLOSE_RE.sub("", FRAME_OPEN_RE.sub("", body, count=1))
-            band, bg = FRAMES[cls]
-            new_inner = ("\n\n" + head.strip() + "\n" if head else "\n\n") \
-                + FRAME_OPEN.format(band=band, bg=bg) + "\n\n" \
-                + body.strip("\n") + "\n\n" + FRAME_CLOSE + "\n\n"
-            if new_inner != inner:
-                n_changed += 1
-            out.append(src[pos:m.end()] + new_inner)
-            pos = close
-        out.append(src[pos:])
-        c["source"] = "".join(out).splitlines(keepends=True)
-    return n_changed, skipped
+                skipped[raw_cls] += 1
+            else:
+                n_boxes[cls] += 1
+        c["source"] = _rewrite(src, frame).splitlines(keepends=True)
+    return n_boxes, skipped
 
 # ---------------------------------------------------------------------------
 
@@ -328,6 +406,8 @@ def process(nbpath, outpath):
     print(f"output written: {outpath}")
 
     nb = json.load(open(nbpath))
+    before = json.dumps(nb["cells"], ensure_ascii=False)
+    unframe_boxes(nb)        # back to plain boxes: the label rules work on those
     inserted = {cls: 0 for cls in LABELS}
     updated  = {cls: 0 for cls in LABELS}
 
@@ -365,6 +445,7 @@ def process(nbpath, outpath):
 
     n_sections, n_exercises = number_sections_and_exercises(nb)
     n_framed, frame_skipped = frame_boxes(nb)
+    changed = json.dumps(nb["cells"], ensure_ascii=False) != before
 
     json.dump(nb, open(outpath, "w"), ensure_ascii=False, indent=1)
 
@@ -376,7 +457,12 @@ def process(nbpath, outpath):
         print(f"  {cls:6s} ({txt}): +{inserted[cls]} inserted, {updated[cls]} updated")
     print(f"\nsection headings numbered: {n_sections}")
     print(f"exercises numbered: {n_exercises}")
-    print(f"box contents framed or re-framed: {n_framed}")
+    print(f"boxes framed: {sum(n_framed.values())}"
+          + ("" if changed else "   (notebook unchanged)"))
+    for cls in FRAMES:
+        if n_framed[cls]:
+            kind = "frame only, no label" if cls not in LABELS and cls not in EX_TEMPLATES else "label + frame"
+            print(f"  {cls:6s} ({kind}): {n_framed[cls]}")
     for cls, n in frame_skipped.items():
         print(f"  ⚠️  {cls}: {n} box(es) left unframed (they contain another <div>)")
 

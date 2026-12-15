@@ -12,20 +12,50 @@
 
 # Changelog pyphyschemtools
 
-## [0.12.10] - 2026-12-05 "ML"
+## [0.12.13] - 2026-12-15 "fixes VASPcv"
+
+### Fixed
+- **VASPcv / ReadIterVASP.py** (*Quantum Chemistry Corner*): compatibility with VASP 6.5.1 OUTCAR files:
+  - ReadIterVASP.py: EDIFF, NELM and NIONS are read with regular expressions
+    (last occurrence) instead of grep + split. The INCAR block now echoed at
+    the top of the OUTCAR contains EDIFFG and NELM, which gave a negative EDIFF
+    (math domain error) and a wrong NELM.
+  - VASPcv: IDIPOL is matched with "IDIPOL +=" (new column padding), default 0.
+  - VASPcv: number of cores read from "running N mpi-ranks" (times threads per
+    rank if present), fallback on the old "total cores" line.
+  - Older OUTCAR files give unchanged results.
+
+## [0.12.11]-[0.12.12] - 2026-12-08 "styles"
 
 ### Added
-- **New command `add_labels_styles`** (`pyphyschemtools.utils`): labels and
-  frames the styled boxes of a notebook (intro, rq, ex, app, sol, hint, and
-  their English variants). Each box gets a coloured header and a frame, a thin
-  left band and a pale background, written as HTML tables in the markdown, so
-  that it renders identically in Jupyter and in Google Colab. Idempotent;
-  colours set in the `FRAMES` dictionary. Supersedes the former `add_labels`
-  script.
+- **New command `add_labels_styles`** (`pyphyschemtools.utils.add_labels_styles`),
+  which supersedes the former stand-alone `add_labels` script. It formats the
+  styled boxes of a notebook so that they render identically in Jupyter and in
+  Google Colab, where the CSS is not loaded:
+  - coloured header with icon for `intro`, `rq`, `ex`, `app`, `sol`, `hint` and
+    their English variants (`introE`, `rqE`...); exercises are numbered;
+  - frame around the content: thin coloured band on the left, pale background,
+    in the colours of the header. Header and content form a single HTML table,
+    so that no gap appears between them;
+  - new `empty` style: frame only, no header (references, side notes...);
+  - section headings numbered ([A], [A.1], [A.1.1]...);
+  - idempotent: a second run leaves the notebook unchanged; boxes framed with an
+    earlier format are converted; colours set in the `FRAMES` dictionary;
+  - timestamped backup before any change; final report by style, with a warning
+    for unknown box classes.
+
+### Changed
 - **`visualID.css`**: the boxes handled by `add_labels_styles` no longer carry
-  their own CSS header, background or border (they would duplicate the label
-  and the frame); table cells inside them are left-aligned in JupyterLab. Fixed
-  an invalid colour (`##37665f`) and a font selector that matched nothing.
+  their own CSS header (`::before`), background or border, which would duplicate
+  the header and the frame now written in the markdown. Inside these boxes,
+  tables use `table-layout: auto` and left-aligned cells, and the line spacing
+  of ordinary markdown text is restored (JupyterLab sets `line-height: normal`
+  in table cells).
+
+### Fixed
+- **`visualID.css`**: invalid colour `##37665f` in `hint`/`hintE`; font selector
+  listing box names without the class dot, which matched nothing; unused
+  `.exold` class removed.
 
 ## [0.12.10] - 2026-12-05 "ML"
 

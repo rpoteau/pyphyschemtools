@@ -109,23 +109,31 @@ class TableauPeriodique:
         self.patch_elements()
 
     def patch_elements(self):
-        '''
-        Ce patch, appliqué à self.elements, créé par l'appel à create_vis_dataframe(), va servir à :
-        - corriger certaines classifications de familles (retire les éléments du groupe 12 de la
-          famille des métaux de transition, qui est le choix CONTESTABLE par défaut de mendeleev) ;
-          cette partie est commune à TableauPeriodique et à sa sous-classe anglaise PeriodicTable
-        - ajouter des informations localisées (noms des éléments et des familles) via
-          self._localize_names(), surchargeable par une sous-classe
-        - ajouter des données supplémentaires (énergie de première ionisation) via
-          self._ajouter_donnees()
+        """
+        Corrige et complète self.elements, le DataFrame créé par l'appel à
+        create_vis_dataframe() de mendeleev.vis.
 
-        input :
-        elements est un dataframe pandas préalablement créé par la fonction create_vis_dataframe() de mendeleev.vis
+        Ce patch sert à :
 
-        output :
-        elements avec les colonnes ajoutées par _localize_names() et _ajouter_donnees()
-        + correction des données name_series et series_id pour les éléments Zn, Cd, Hg, Cn
-        '''
+        - corriger certaines classifications de familles : il retire les
+          éléments du groupe 12 de la famille des métaux de transition,
+          choix contestable par défaut de mendeleev ; cette partie est
+          commune à TableauPeriodique et à sa sous-classe anglaise
+          PeriodicTable ;
+        - ajouter des informations localisées (noms des éléments et des
+          familles) via self._localize_names(), surchargeable par une
+          sous-classe ;
+        - ajouter des données supplémentaires (énergie de première
+          ionisation) via self._ajouter_donnees().
+
+        Returns
+        -------
+        None
+            self.elements est modifié sur place. Il contient les colonnes
+            ajoutées par _localize_names() et _ajouter_donnees(), et les
+            données name_series et series_id sont corrigées pour les
+            éléments Zn, Cd, Hg et Cn.
+        """
         # les éléments du groupe 12 ne sont pas des métaux de transition
         # (correction indépendante de la langue, donc commune aux deux classes)
         self.elements.loc[29,"name_series"] = 'Metals'

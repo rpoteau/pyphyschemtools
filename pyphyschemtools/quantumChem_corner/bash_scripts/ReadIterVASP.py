@@ -19,6 +19,13 @@
 #   limitations under the License.
 #
 # *****************************************************************************
+#   Patch 2026-12-15 (R. Poteau): compatibility with the OUTCAR of VASP 6.5.1
+#   - EDIFF, NELM and NIONS are now read line by line with regular expressions
+#     (last occurrence). The INCAR echo written at the top of recent OUTCAR files
+#     contains EDIFFG and NELM, which were matched first by grep and gave a
+#     negative EDIFF (math domain error in log10) and a wrong NELM (65 for 650).
+#   - Older OUTCAR files (no INCAR echo) give the same results as before.
+# *****************************************************************************
 
 import subprocess
 import os
@@ -29,11 +36,27 @@ from optparse import OptionParser
 
 def main():
 
-    def get_number_of_atoms(where):
-    	return int(subprocess.getoutput("grep \"NIONS\" " + where).split()[11])
+    def last_value(lines, pattern, name):
+    	"""Value captured by pattern on the last line that matches it.
+    	
+    	Reading the lines directly (instead of grepping and splitting) is robust to
+    	the INCAR echo that recent VASP versions write at the top of the OUTCAR, and
+    	to EDIFFG lines, which also contain the string EDIFF."""
+    	value = None
+    	for line in lines:
+    		match = re.search(pattern, line)
+    		if match:
+    			value = match.group(1)
+    	if value is None:
+    		sys.stderr.write(FAIL + "Could not find " + name + " in the OUTCAR file." + ENDC + "\n")
+    		sys.exit(1)
+    	return value
     
-    def get_ediff(where):
-    	return float(subprocess.getoutput("grep \"  EDIFF\" " + where).split()[2])
+    def get_number_of_atoms(lines):
+    	return int(last_value(lines, r"NIONS\s*=\s*(\d+)", "NIONS"))
+    
+    def get_ediff(lines):
+    	return float(last_value(lines, r"^\s*EDIFF\s*=\s*([-+0-9.eE]+)", "EDIFF"))
     
     # Some ANSI colors
     OKGREEN = '\033[92m'
@@ -62,9 +85,9 @@ def main():
     	outcarlines = outcar.readlines()
     
     	#Find max iterations
-    	nelmax = int(subprocess.getoutput("grep NELM " + outcarfile).split()[2][0:-1])
-    	natoms = get_number_of_atoms(outcarfile)
-    	ediff = math.log10(float(get_ediff(outcarfile)))
+    	nelmax = int(last_value(outcarlines, r"^\s*NELM\s*=\s*(\d+)", "NELM"))
+    	natoms = get_number_of_atoms(outcarlines)
+    	ediff = math.log10(get_ediff(outcarlines))
     
     	re_energy = re.compile("energy  without entropy=")
     	re_iteration = re.compile("Iteration")

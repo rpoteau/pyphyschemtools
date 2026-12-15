@@ -1,6 +1,6 @@
 [project]
 name = "pyphyschemtools"
-version = "0.12.11"
+version = "0.12.13"
 description = "A comprehensive Python toolbox for physical chemistry and cheminformatics"
 authors = [{name = "Romuald POTEAU, LPCNO", email = "romuald.poteau@utoulouse.fr"}]
 readme = "README.md"
@@ -117,3 +117,5 @@ pipManagement = "pyphyschemtools.utils.pipManagement:run"
 
 # notebook formatting: labels and frames of the styled boxes
 add_labels_styles = "pyphyschemtools.utils.add_labels_styles:main"
+
+selectlobster = "pyphyschemtools.lobster_select:main" 

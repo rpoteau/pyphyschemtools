@@ -5,36 +5,57 @@ from .visualID_Eng import fg, bg, hl
 from .core import centerTitle, centertxt
 import numpy as np
 
-def y2c(mc2i,y):
-    import tensorflow as tf
-    from tensorflow import keras
-    #from keras.utils import np_utils
+def y2c(mc2i, y, num_classes=None):
+    """
+    One-hot-encodes a pandas Series of categories, given a category-to-integer mapping.
+
+    Args:
+        mc2i (dict): Mapping from each category to an integer index, for
+            instance ``{"cat": 0, "dog": 1}``. It must contain every
+            category present in `y`.
+        y (pandas.Series): Categorical labels to encode. It is copied,
+            so the input is left unchanged.
+        num_classes (int, optional): Number of columns of the result.
+            Default None, which uses the largest index of `mc2i` plus
+            one, so that the width does not depend on which categories
+            happen to be present in `y`.
+
+    Returns:
+        numpy.ndarray: One-hot matrix of shape ``(len(y), num_classes)``.
+    """
     from keras.utils import to_categorical
-    y_array = y.copy()
-    y_array = y_array.to_numpy() # transformation au format numpy
-    # transformation des valeurs de y1 & y2 en entiers
+
+    if num_classes is None:
+        num_classes = max(mc2i.values()) + 1
+    y_array = y.to_numpy().copy()    # numpy copy, the input Series is untouched
     for x in range(len(y_array)):
-        #print(x, y_array[x], mapc2i[y_array[x]])
         y_array[x] = mc2i[y_array[x]]
-    yohe = to_categorical(y_array)
-    del y_array
-    return yohe
+    return to_categorical(y_array.astype(int), num_classes=num_classes)
 
 def categorizeY_2ohe(Ctot, y1, y2):
     """
-    one-hot-encodes a pandas column of categorical data
+    One-hot-encodes two pandas columns of categorical data.
 
-    input:
+    The categories are read from the reference column `Ctot`, so that
+    both outputs use the same mapping and the same number of columns.
 
-    - Ctot is the reference pandas column, necessary to find all unique categories in this column
-    - y1 and y2 are the actual pandas column that will be categorized. y1 and y2 are supposed to be the ytest and ytrain subsets of Ctot  
+    Parameters
+    ----------
+    Ctot : pandas.Series
+        Reference column, used to find all the unique categories.
+    y1 : pandas.Series
+        Column to encode, typically the train or test subset of `Ctot`.
+    y2 : pandas.Series
+        Second column to encode, typically the other subset of `Ctot`.
 
-    output:
-
-    - y1ohe and y2ohe are the numpy arrays returned by this routine
-
+    Returns
+    -------
+    y1ohe : numpy.ndarray
+        One-hot matrix of `y1`, of shape ``(len(y1), n_categories)``.
+    y2ohe : numpy.ndarray
+        One-hot matrix of `y2`, of shape ``(len(y2), n_categories)``.
     """
-    
+
     uv = Ctot.unique()
     print(f"Catégories uniques : {uv}") 
     mapc2i = {}
@@ -50,20 +71,24 @@ def categorizeY_2ohe(Ctot, y1, y2):
 def plotModel(model, model_id, MODELS_PATH=".", fig_extension="png", resolution=300,
               show_shapes=True, show_layer_names=True, show_layer_activations=True,
               display_width=10.0):
-    '''
+    """
     Saves a plot of a keras model to a given folder, creating it if needed,
     and displays it in the notebook.
 
-    input:
-        - model = keras model
-        - model_id = name of the model file, without an extension
-        - MODELS_PATH = folder the figure is written to, str or Path. Default: "."
-        - fig_extension = image format. Default: png
-        - resolution = dpi of the saved file. Default: 300
-        - display_width = width of the inline preview, in inches. Default: 10
-    returns:
-        - the Path of the file that was written
-    '''
+    Args:
+        model (keras.Model): The model to plot.
+        model_id (str): Name of the model file, without an extension.
+        MODELS_PATH (str or Path): Folder the figure is written to. Default ".".
+        fig_extension (str): Image format. Default "png".
+        resolution (int): Dpi of the saved file. Default 300.
+        show_shapes (bool): Show the tensor shapes. Default True.
+        show_layer_names (bool): Show the layer names. Default True.
+        show_layer_activations (bool): Show the activations. Default True.
+        display_width (float): Width of the inline preview, in inches. Default 10.
+
+    Returns:
+        pathlib.Path: The path of the file that was written.
+    """
     import matplotlib.pyplot as plt
     from tensorflow.keras.utils import plot_model
     from pathlib import Path

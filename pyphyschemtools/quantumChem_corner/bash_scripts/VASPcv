@@ -38,7 +38,7 @@ On_Cyan='\033[46m'        # Cyan
 On_White='\033[47m'       # White
 #
 echo '------------------------------------------------------------------------------------------------------------'
-echo -e "$BIWhiteC$On_Black             VASPcv v.20240311 (enhanced with the ReadIterVASP.py tool, aka grad2.py of P. Larsson)         $COff"
+echo -e "$BIWhiteC$On_Black             VASPcv v.20261215 (enhanced with the ReadIterVASP.py tool, aka grad2.py of P. Larsson)         $COff"
 echo '------------------------------------------------------------------------------------------------------------'
 if [ ! -f $1 ]; then
    echo "File $1 not found!"
@@ -65,7 +65,8 @@ ISMEAR=`grep "ISMEAR =" $OUTCARf | tail -1 |tr -s " " |cut -d " " -f 4 |sed -e '
 SIGMA=`grep "ISMEAR =" $OUTCARf | tail -1 |tr -s " " |cut -d " " -f 7`
 ISPIN=`grep "ISPIN  =" $OUTCARf | tail -1 | tr -s " " |cut -d " " -f 4`
 ENCUT=`grep "ENCUT  =" $OUTCARf | tail -1 | tr -s " " |cut -d " " -f 4`
-IDIPOL=`grep "IDIPOL =" $OUTCARf | tail -1 | tr -s " " | cut -d " " -f 4`
+IDIPOL=`grep -E "IDIPOL +=" $OUTCARf | tail -1 | tr -s " " | cut -d " " -f 4`
+IDIPOL=${IDIPOL:-0}   # recent VASP versions pad the name with blanks, hence the regular expression
 if (( $IBRION == 5 || $IBRION == 6 )); then
    DOF=`grep "Degrees of freedom DOF   =" $OUTCARf | tr -s " " | cut -d " " -f 7`
    echo -e "$BlueC VIBRATIONAL CALCULATION (IBRION=$IBRION).$COff DOF: $DOF   ; NFREE: $NFREE   ; POTIM: $POTIM"
@@ -169,7 +170,15 @@ if [ `grep -c 'Elapsed time (sec):' $OUTCARf` -ge 1 ]; then
    grep 'Elapsed time (sec):' $OUTCARf | sed -e 's/^[ \t]*//'
    nscf=`grep -c 'gy w' $OUTCARf`
    nopt=`grep -c 'gy  w' $OUTCARf`
-   ncore=`grep 'total core' $OUTCARf |cut -c 12-| sed -e 's/^[ \t]*//g' |cut -d " " -f 1`
+   # number of cores: "running N mpi-ranks" (VASP 6.4 and later, times the threads per
+   # rank if given), or "running on N total cores" (older versions)
+   ncore=`grep -m 1 -E 'running +[0-9]+ mpi-ranks' $OUTCARf | sed -E 's/^ *running +([0-9]+) mpi-ranks.*/\1/'`
+   if [ -n "$ncore" ]; then
+      nthr=`grep -m 1 -E 'mpi-ranks, with +[0-9]+ threads/rank' $OUTCARf | sed -E 's/.*with +([0-9]+) threads\/rank.*/\1/'`
+      if [ -n "$nthr" ]; then ncore=$((ncore*nthr)); fi
+   else
+      ncore=`grep 'total core' $OUTCARf |cut -c 12-| sed -e 's/^[ \t]*//g' |cut -d " " -f 1`
+   fi
    et=`grep 'Elapsed time (sec):' $OUTCARf |cut -c 45- | sed -e 's/^[ \t]*//g'`
    CPUt=`echo "scale=0;$ncore*$et/3600" |bc`
    echo

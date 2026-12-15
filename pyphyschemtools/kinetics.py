@@ -309,6 +309,7 @@ class kbasic:
         Calcule aussi le temps de demi-réaction t_1/2 (stocké dans
         self.t_half et affiché), selon la formule propre à l'ordre choisi
         (voir section 3.4 "Theory" de Kinetics.md) :
+
           - ordre 0 : t_1/2 = Y0 / (2*k)
           - ordre 1 : t_1/2 = ln(2) / k
           - ordre 2 : t_1/2 = 1 / k
@@ -330,6 +331,7 @@ class kbasic:
         Also computes the half-life t_1/2 (stored in self.t_half and
         printed), using the order-specific formula (see section 3.4
         "Theory" in Kinetics.md):
+
           - order 0: t_1/2 = Y0 / (2*k)
           - order 1: t_1/2 = ln(2) / k
           - order 2: t_1/2 = 1 / k
@@ -1316,19 +1318,19 @@ def superpose_plots(studies, order=1, show_experimental=True, labels=None,
     La légende indique automatiquement, pour chaque étude, si Y0 et/ou Yinf
     ont été figés dans l'ajustement effectivement tracé.
 
-    Args :
-        studies (list[KORD]) : les instances KORD à comparer (peuvent être
+    Args:
+        studies (list[KORD]): les instances KORD à comparer (peuvent être
             des fits de la même donnée, sous des réglages différents).
         order (int, optionnel) : l'ordre à tracer pour toutes les études
             (0, 1 ou 2). Par défaut 1.
-        show_experimental (bool, optionnel) : si True (par défaut), superpose
+        show_experimental (bool, optionnel): si True (par défaut), superpose
             aussi les données mesurées de chaque étude.
-        labels (list[str] ou None, optionnel) : légendes de base pour chaque
+        labels (list[str] ou None, optionnel): légendes de base pour chaque
             étude ; par défaut "Study 1", "Study 2", ... (le statut
             fix_Y0/fix_Yinf est ajouté automatiquement).
-        fix_Y0, fix_Yinf (bool, optionnel) : transmis à fit() pour toute
+        fix_Y0, fix_Yinf (bool, optionnel): transmis à fit() pour toute
             étude dont `order` n'est pas déjà dans son .results.
-        save_img : comme pour simulate_plot()/plot_all_fits().
+        save_img: comme pour simulate_plot()/plot_all_fits().
 
     EN — Overlays, on a single graph, the **fitted** (not guess) curve of
     one chosen order for several KORD instances — typically the same
@@ -1924,9 +1926,9 @@ class ReactionNetwork:
         return {sp: sol.y[i][inv_order] for i, sp in enumerate(self.species)}
 
     def qssa_check(self, species, t, k_values=None):
-        """
+        r"""
         Checks, numerically, how good the quasi-steady-state
-        approximation (QSSA/QSSA) is for ``species`` at each time in
+        approximation (QSSA) is for ``species`` at each time in
         ``t`` -- the classic question for an intermediate in a
         consecutive mechanism (e.g. B in A -> B -> C): is d[B]/dt really
         negligible compared to how fast B is being produced and
@@ -1939,7 +1941,11 @@ class ReactionNetwork:
         and consumption both counted as positive, so they cannot cancel
         out the way they do in the net rate):
 
-        $$\\text{QSSA ratio}(t) = \\frac{|d[\\text{species}]/dt|}{\\sum_j |\\text{contribution}_j(t)|}$$
+        ..math::
+
+           \text{QSSA ratio}(t) =
+           \frac{\left| \dfrac{d[\text{species}]}{dt} \right|}
+                {\sum_j \left| \text{contribution}_j(t) \right|}
 
         A ratio close to 0 means production and consumption are nearly
         balanced (net change negligible compared to the flux passing

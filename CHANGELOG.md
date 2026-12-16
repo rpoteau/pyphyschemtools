@@ -12,6 +12,18 @@
 
 # Changelog pyphyschemtools
 
+## [0.13.0] - 2026-12-16 "TB.py: tight-binding teaching module"
+
+### Added
+- **New `TB.py` module**: helper functions built on top of [pybinding](https://docs.pybinding.site/en/stable/) for tight-binding teaching and research notebooks — density of states on a Monkhorst-Pack mesh, Fermi level/electron occupation, and reconstruction/visualization of Bloch wavefunctions over a finite supercell (a quantity pybinding does not expand in real space on its own). Companion documentation: `TB.md`; companion teaching notebook: [`TB.ipynb`](https://github.com/rpoteau/pyPhysChem/blob/main/TB.ipynb), in the `pyPhysChem` repository.
+    - **Density of states**: `MK(reciprocal_vectors, nmesh_k)` builds the Monkhorst-Pack $\mathbf{k}$-point grid; `lorentzian`/`gaussian`/`sum_signals` broaden the eigenvalues; `plot_kdosMP(solver, lattice, ...)` solves the model on the grid, plots $E = f(\text{DOS})$, and prints the integrated DOS (a check against the number of bands).
+    - **Fermi level and electron occupation**: `fermi_level(solver, lattice, n_electrons, nmesh_k, temperature)` locates the Fermi energy ($T=0$, midpoint between the highest occupied and lowest virtual state on the mesh) or the chemical potential $\mu(T)$ ($T>0$, found by `scipy.optimize.brentq` so that Fermi-Dirac occupation conserves `n_electrons`). `plot_kdosMP` accepts `n_electrons`/`temperature` to draw $E_F$ and shade the occupied states (weighted by the Fermi-Dirac distribution when `temperature>0`), and `E_window=(Emin, Emax)` to zoom the energy axis around a region of interest (e.g. a small thermally-populated conduction band). `plot_bloch_wavefunction`/`plot_bloch_wavefunctions_stack` accept the same `n_electrons` to tag each state's title `[occ.]`/`[virt.]`.
+    - **Bloch wavefunctions**: `bloch_wavefunction(model, solver, k, band_index, n_cells)` reconstructs $\psi_{n\mathbf{k}}(\mathbf{r})$ over a finite supercell (tiling pybinding's per-unit-cell eigenvector with the correct Bloch phase), fixing the overall gauge (largest-amplitude coefficient real and positive). `bond_segments(model, n_cells)` draws the corresponding bonds, colored by hopping *family* (physically distinct interaction, e.g. nearest- vs. second-neighbor), not by individual cell-shift direction, with bonds away from the reference cell lightened. `plot_bloch_wavefunction`/`plot_bloch_wavefunctions_stack` plot $\mathrm{Re}/\mathrm{Im}/|\psi|^2/\arg(\psi)$ with the bonds underneath, the latter stacking several states by increasing energy on one shared color scale, optionally in 2 columns (`n_cols=2`, odd state counts handled by giving the extra state to the left column).
+    - Figure sizing for the Bloch-wavefunction plots is calibrated from the model's real geometry (a 0.1 nm bond drawn 0.8 cm long, capped at 10 cm per subplot/column width and 24 cm total stack height) rather than a fixed figure size, with the frame passing exactly through the outermost atoms and an automatically-sized atomic-orbital marker radius (90 % of the shortest interatomic distance by default).
+
+### Documentation
+- **New `TB.md`**: principle (tight-binding method, Bloch's theorem, DOS on a Monkhorst-Pack mesh), pybinding objects used, full description of the density-of-states/Fermi-level and Bloch-wavefunction functions, worked recipes (hydrogen chains, bonding/nonbonding/antibonding states, the Peierls gap in real space, graphene's π bands along Γ-K-M-Γ, thermal occupation across graphene's Dirac point), limitations, and references (pybinding, Hoffmann, Canadell/Doublet/Iung, Monkhorst-Pack).
+
 ## [0.12.13] - 2026-12-15 "fixes VASPcv"
 
 ### Fixed

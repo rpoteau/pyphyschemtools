@@ -661,14 +661,27 @@ def read_pair_list(path: str | Path, n_spin: int, n_pairs: int) -> np.ndarray:
         directly from the file for each spin channel and pair, in the
         same pair order as ``CohpHeader.pair_labels``.
     """
-    lines = [l for l in _read_lines(path) if l.strip()]
+    rows = []
+    for line in _read_lines(path):
+        tokens = line.split()
+        if len(tokens) >= 8 and tokens[0].isdigit():
+            rows.append(tokens)
     values = np.zeros((n_spin, n_pairs))
-    li = 0
-    for s in range(n_spin):
-        li += 1  # column header line
-        for p in range(n_pairs):
-            values[s, p] = float(lines[li].split()[-1])
-            li += 1
+    if len(rows) == n_pairs:
+        # LOBSTER 6 layout: one row per pair, one column per spin
+        for p, tokens in enumerate(rows):
+            for s in range(n_spin):
+                values[s, p] = float(tokens[len(tokens) - n_spin + s])
+    elif len(rows) >= n_pairs * n_spin:
+        # older layout: one block of n_pairs rows per spin channel
+        for s in range(n_spin):
+            for p in range(n_pairs):
+                values[s, p] = float(rows[s * n_pairs + p][-1])
+    else:
+        raise ValueError(
+            f"{path}: found {len(rows)} data rows, expected {n_pairs} "
+            f"(or {n_pairs * n_spin} for {n_spin} spin blocks)."
+        )
     return values
 
 
@@ -808,6 +821,7 @@ class PdosSpec:
     band_center: bool = False
     add_refs: list[int] | None = None
     color: str | None = None
+    max_atom: int | None = None  # atoms above this number are ignored (--diff reference)
     set_emin: float | None = None
     set_emax: float | None = None
     int_emin: str | None = None
@@ -831,6 +845,27 @@ class PdosSpec:
         symbols: list[str] | None = None,
     ) -> np.ndarray:
         """Resolve this spec's atom selector to a sorted array of 1-indexed atom numbers.
+
+        If ``max_atom`` is set (reference of a ``--diff`` run, which can be
+        smaller than the system), the atoms above it are dropped.
+        """
+        try:
+            atoms = self._atom_indices(core_surface, all_specs, symbols)
+        except ValueError:
+            if self.max_atom is None:
+                raise
+            return np.array([], dtype=int)  # reference without a core/surface file
+        if self.max_atom is not None:
+            atoms = atoms[atoms <= self.max_atom]
+        return atoms
+
+    def _atom_indices(
+        self,
+        core_surface: CoreSurfaceSelection | None = None,
+        all_specs: list["PdosSpec"] | None = None,
+        symbols: list[str] | None = None,
+    ) -> np.ndarray:
+        """Unclipped selector resolution (see `atom_indices`).
 
         Parameters
         ----------
@@ -1307,6 +1342,8 @@ class LobsterSelect:
         # see read_cohp_coop/compute_cohp_coop_profiles); reading/computing
         # it at all is opt-in.
         self.compute_coop = compute_coop
+        # --diff reference: ignore the atoms of the control file that the structure lacks
+        self.clip_to_structure = False
         # Actual reading of these files (CONTCAR/POSCAR, core/surface,
         # selectLOBSTER.in, OUTCAR) is deferred to `read_inputs`, called
         # from `run`, so it can be timed as a single "startup" step --
@@ -1361,6 +1398,9 @@ class LobsterSelect:
         )
         # control file is parsed once GAUSSIAN is known, so headers can use the right smearing width
         self.read_control()
+        if self.clip_to_structure:
+            for spec in self.control.pdos_specs:
+                spec.max_atom = self.structure.n_atoms
         self.read_outcar_summary()
 
     def read_outcar_summary(self) -> None:
@@ -1449,15 +1489,20 @@ class LobsterSelect:
                     continue
             if self.core_surface is not None:
                 cs = self.core_surface
-                a1_core, a1_surf = i1 in cs.core, i1 in cs.surface
-                a2_core, a2_surf = i2 in cs.core, i2 in cs.surface
-                if spec.core1 and not (a1_core if forward else a2_core):
-                    continue
-                if spec.surface1 and not (a1_surf if forward else a2_surf):
-                    continue
-                if spec.core2 and not (a2_core if forward else a1_core):
-                    continue
-                if spec.surface2 and not (a2_surf if forward else a1_surf):
+                # Same-element pairs (Ru-Ru) match in both orientations, so the
+                # core/surface constraints are tried in each possible order.
+                orientations = []
+                if forward:
+                    orientations.append((i1, i2))
+                if backward:
+                    orientations.append((i2, i1))
+                if not any(
+                    (not spec.core1 or ia in cs.core)
+                    and (not spec.surface1 or ia in cs.surface)
+                    and (not spec.core2 or ib in cs.core)
+                    and (not spec.surface2 or ib in cs.surface)
+                    for ia, ib in orientations
+                ):
                     continue
             selected.append(p)
         return selected
@@ -4359,8 +4404,12 @@ def _diff_pairs(run: "LobsterSelect", spec_index: int, to_ref: dict[int, int] | 
 
 
 def _load_diff_run(directory: Path, control: Path, structure: Path,
-                   core_surface: Path | None, label: str) -> "LobsterSelect":
-    """Run the standard pipeline on one directory, keeping only the notes."""
+                   core_surface: Path | None, label: str,
+                   is_reference: bool = False) -> "LobsterSelect":
+    """Run the standard pipeline on one directory, keeping only the notes.
+
+    For a reference, the atoms of the control file that it does not have
+    (adsorbate atoms in a bare cluster) are ignored."""
     import contextlib
     import io
 
@@ -4370,6 +4419,7 @@ def _load_diff_run(directory: Path, control: Path, structure: Path,
             structure_file=structure, control_file=control, lobster_dir=directory,
             core_surface_file=core_surface,
         )
+        run.clip_to_structure = is_reference
         run.run()
     for line in buffer.getvalue().splitlines():
         if "Note:" in line:
@@ -4410,21 +4460,13 @@ def _make_ref_context(ref_dir: Path, control: Path, structure: Path,
                       core_surface: Path | None) -> _RefContext:
     """Run the pipeline on a reference folder and prepare what --diff compares."""
     label = ref_dir.name or "Ref"
-    ref = _load_diff_run(ref_dir, control, structure, core_surface, label)
+    ref = _load_diff_run(ref_dir, control, structure, core_surface, label, is_reference=True)
     fragments = [
         (k, s) for k, s in enumerate(ref.control.pdos_specs, start=1) if s.add_refs is not None
     ]
-    frag_atoms = {
-        k: s.atom_indices(ref.core_surface, ref.control.pdos_specs, ref.structure.symbols)
-        for k, s in fragments
-    }
+    frag_atoms: dict = {}  # resolved in the numbering of each system, see _diff_one
     plotc = _plotc_keys(ref)
-    plotc_atoms = {
-        k: ref.control.pdos_specs[k - 1].atom_indices(
-            ref.core_surface, ref.control.pdos_specs, ref.structure.symbols
-        )
-        for k in plotc
-    }
+    plotc_atoms: dict = {}
     n_specs = len(ref.control.analysis_specs)
 
     def set_name(k: int) -> str:
@@ -4458,6 +4500,16 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
     to_sys = {r: s for s, r in to_ref.items()}
     sys_table = _diff_atom_table(run, plotc)
     n_sys = run.structure.n_atoms
+    # The sets of the control file use the numbering of the system.
+    all_specs = run.control.pdos_specs
+    frag_atoms = {
+        k: all_specs[k - 1].atom_indices(run.core_surface, all_specs, run.structure.symbols)
+        for k, _ in fragments
+    }
+    plotc_atoms = {
+        k: all_specs[k - 1].atom_indices(run.core_surface, all_specs, run.structure.symbols)
+        for k in plotc
+    }
     unmapped = [s for s in range(1, n_sys + 1) if s not in to_ref]
     missing_ref = [r for r in range(1, ref.structure.n_atoms + 1) if r not in to_sys]
 
@@ -4499,8 +4551,8 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
 
     row: dict = {"system": label, "n_atoms": n_sys, "n_unmatched": len(unmapped)}
 
-    def frag_delta(atoms_ref: np.ndarray, col: str, mean: bool) -> tuple[int, float, float]:
-        pairs = [(int(r), to_sys[int(r)]) for r in atoms_ref if int(r) in to_sys]
+    def frag_delta(atoms_sys: np.ndarray, col: str, mean: bool) -> tuple[int, float, float]:
+        pairs = [(to_ref[int(a)], int(a)) for a in atoms_sys if int(a) in to_ref]
         if not pairs:
             return 0, float("nan"), float("nan")
         a = np.array([ref_table.at[r, col] for r, _ in pairs])
@@ -4585,7 +4637,7 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
     for title, fname, col in jmol_items:
         values = atoms[col].to_numpy(dtype=float)
         if col.startswith("d_bc"):
-            keep = set(int(to_sys[int(r)]) for r in plotc_atoms[int(col[4:])] if int(r) in to_sys)
+            keep = set(int(a) for a in plotc_atoms[int(col[4:])] if int(a) in to_ref)
             values = np.where(atoms["atom_sys"].isin(keep), values, np.nan)
         if np.isnan(values).all():
             continue

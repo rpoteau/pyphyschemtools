@@ -413,7 +413,7 @@ The file written for Jmol contains Slater-type orbitals with the exponents conve
 selectlobster --diff reactions.in -s CONTCAR.xyz
 ```
 
-The `reactions.in` file lists the systems and, for each one, the reaction that forms it from a substrate. The substrate is the first term of the reaction, and its folder is the reference of that system. All differences are system minus reference. A system folder is a complete calculation, with the LOBSTER files and the OUTCAR. The control file is written once, with the atom numbers of the reference, and is looked for in the current directory and then in the first reference folder. The `pdosadd` sets define the fragments, and the pDOS sets with `plotC` give the band centers.
+The `reactions.in` file lists the systems and, for each one, the reaction that forms it from a substrate. The substrate is the first term of the reaction, and its folder is the reference of that system. All differences are system minus reference. A system folder is a complete calculation, with the LOBSTER files and the OUTCAR. The control file is written once, with the atom numbers of the system, and is looked for in the current directory and then in the first reference folder. A fragment whose atoms have no counterpart in a reference, such as the adsorbate in a bare cluster, shows `nan` for that reference. The `pdosadd` sets define the fragments, and the pDOS sets with `plotC` give the band centers. The sets are resolved with the numbering of the system and carried to the reference through the atom map, so that the same control file serves for all the references.
 
 Without a reactions file, `selectlobster --diff Ref/ Hybrid/ Bstar/ -s CONTCAR.xyz` compares the folders that follow the first one with the first one. The file `reactions.in` of the current directory, or the one given with `--reactions`, then only adds the adsorption energies.
 
@@ -428,6 +428,18 @@ Without a reactions file, `selectlobster --diff Ref/ Hybrid/ Bstar/ -s CONTCAR.x
 ```
 
 A system atom that is not listed is matched with the reference atom of the same number. If that number is already used by another line, the program stops and asks for an explicit line. It also stops if two matched atoms are of different elements. The matching is printed before the results.
+
+**A system with two references.** To follow a dissociative adsorption, compare the system with the bare cluster and with the isolated molecule. The two reactions below have the same energy, but not the same substrate, so that the folder `Ads` is compared first with `Ru13` and then with `Acid`. For the second one, `atommap_Acid.dat` gives the correspondence between the adsorbate atoms and the molecule.
+
+```text
+Ads    Ru13 + Acid
+Ads    Acid + Ru13
+```
+
+```text
+1-13    -            ! metal atoms, not in the molecule
+14-21   1-8          ! adsorbate atoms in the order of the molecule
+```
 
 **What is compared.**
 

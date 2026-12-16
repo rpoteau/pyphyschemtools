@@ -3,8 +3,8 @@
 The pyphyschemtools library provides a comprehensive suite of utilities for Physical Chemistry, ranging from spectroscopic unit management to kinetic modeling and cheminformatics.
 """
 
-__version__ = "0.12.13"
-__last_update__ = "2026-12-15"
+__version__ = "0.13.0"
+__last_update__ = "2026-12-16"
 
 import importlib
 import importlib.util
@@ -36,7 +36,7 @@ def __getattr__(name):
         ".kinetics", ".lobster_select",
         ".misc", ".nano", ".orgachem",
         ".spectro", ".survey", ".symmetry",
-        ".sympyUtilities", ".tools4AS", ".units"
+        ".sympyUtilities", ".tools4AS", ".TB", ".units"
     ]
 
     import_errors = []

@@ -39,6 +39,24 @@ On_White='\033[47m'       # White
 #
 echo '------------------------------------------------------------------------------------------------------------'
 echo -e "$BIWhiteC$On_Black             VASPcv v.20261215 (enhanced with the ReadIterVASP.py tool, aka grad2.py of P. Larsson)         $COff"
+# VASP version, read from the first line of the OUTCAR (also if gzipped), centered under the title
+VASPver=""
+if [ -f "$1" ]; then
+   if [ "${1: -3}" == ".gz" ]; then
+      VASPver=`zcat "$1" 2>/dev/null | head -1 | sed -E 's/^ +//; s/ +$//; s/ +/ /g'`
+   else
+      VASPver=`head -1 "$1" | sed -E 's/^ +//; s/ +$//; s/ +/ /g'`
+   fi
+fi
+if [ -n "$VASPver" ]; then
+   bannerw=108
+   verl=${#VASPver}
+   left=$(( (bannerw-verl)/2 ))
+   if [ $left -lt 0 ]; then left=0; fi
+   right=$(( bannerw-verl-left ))
+   if [ $right -lt 0 ]; then right=0; fi
+   printf "%b%*s%s%*s%b\n" "$BIWhiteC$On_Black" $left "" "$VASPver" $right "" "$COff"
+fi
 echo '------------------------------------------------------------------------------------------------------------'
 if [ ! -f $1 ]; then
    echo "File $1 not found!"

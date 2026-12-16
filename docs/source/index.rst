@@ -72,6 +72,7 @@ The package provides a versatile ecosystem for researchers:
 
    theoryDocs/QuantumChemCorner
    theoryDocs/SelectLOBSTER
+   theoryDocs/TB
 
 .. toctree::
    :maxdepth: 2

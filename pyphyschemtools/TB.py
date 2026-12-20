@@ -43,6 +43,59 @@ def norm(V: np.ndarray) -> float:
     """
     return np.sqrt(V[0] ** 2 + V[1] ** 2 + V[2] ** 2)
 
+def _fold_to_first_bz_symmetric(
+    kx: np.ndarray, ky: np.ndarray, reciprocal_vectors: np.ndarray, nmesh_k: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Fold a 2D Monkhorst-Pack mesh into the first Brillouin zone, enforcing
+    exact inversion symmetry.
+
+    A point and its grid-index mirror (i, j) <-> (N1-1-i, N2-1-j) are
+    folded together, so they always end up as exact opposites of each
+    other, even when both lie almost exactly on the zone boundary: folding
+    each point independently could otherwise pick two different periodic
+    images for the pair, by an essentially arbitrary floating-point
+    tie-break.
+
+    Parameters
+    ----------
+    kx, ky : np.ndarray
+        Raw (unfolded) Cartesian k-points, as returned by `MK`, flattened
+        in `np.meshgrid(..., indexing="ij").ravel()` order.
+    reciprocal_vectors : np.ndarray
+        Reciprocal lattice vectors (only the first two, 2D, are used).
+    nmesh_k : tuple of int
+        Number of k-points along each reciprocal direction (same as passed
+        to `MK`).
+
+    Returns
+    -------
+    kx_folded, ky_folded : np.ndarray
+        Folded Cartesian coordinates, same shape as the inputs.
+    """
+    N1, N2 = nmesh_k
+    kx_folded = np.empty_like(kx)
+    ky_folded = np.empty_like(ky)
+    done = np.zeros(kx.size, dtype=bool)
+
+    for i in range(N1):
+        for j in range(N2):
+            idx = i * N2 + j
+            if done[idx]:
+                continue
+            idx_opp = (N1 - 1 - i) * N2 + (N2 - 1 - j)
+
+            fx, fy = _fold_to_first_bz(
+                np.array([kx[idx]]), np.array([ky[idx]]), reciprocal_vectors
+            )
+            kx_folded[idx], ky_folded[idx] = fx[0], fy[0]
+            done[idx] = True
+
+            if idx_opp != idx:
+                kx_folded[idx_opp], ky_folded[idx_opp] = -fx[0], -fy[0]
+                done[idx_opp] = True
+
+    return kx_folded, ky_folded
 
 def MK(
     reciprocal_vectors: np.ndarray, nmesh_k: tuple[int, int]
@@ -59,26 +112,27 @@ def MK(
 
     Returns
     -------
-    kx_grid, ky_grid : np.ndarray
-        Cartesian coordinates of the k-points (nm^-1).
+    kx, ky : np.ndarray
+        Cartesian coordinates (nm^-1) of every k-point of the mesh, flattened:
+        length nmesh_k[0] for a 1D model, nmesh_k[0]*nmesh_k[1] for a 2D model.
     normb1, normb2 : float
         Norms of the reciprocal lattice vectors (0 for a 1D model).
     """
     normb1 = norm(reciprocal_vectors[0])
     nb1 = np.linspace(1, nmesh_k[0], nmesh_k[0])
-    kb1 = (2 * nb1 - nmesh_k[0] - 1) / nmesh_k[0]
+    kb1 = (2 * nb1 - nmesh_k[0] - 1) / (2 * nmesh_k[0])
     if reciprocal_vectors.shape[0] == 1:
-        kx_grid = normb1 * kb1
+        kx = normb1 * kb1
         normb2 = 0.0
-        ky_grid = np.array([0.0])
+        ky = np.zeros_like(kx)
     else:
         normb2 = norm(reciprocal_vectors[1])
         nb2 = np.linspace(1, nmesh_k[1], nmesh_k[1])
-        kb2 = (2 * nb2 - nmesh_k[1] - 1) / nmesh_k[1]
-        kx_grid = kb1 * reciprocal_vectors[0][0] + kb2 * reciprocal_vectors[1][0]
-        ky_grid = kb1 * reciprocal_vectors[0][1] + kb2 * reciprocal_vectors[1][1]
-    return kx_grid, ky_grid, normb1, normb2
-
+        kb2 = (2 * nb2 - nmesh_k[1] - 1) / (2 * nmesh_k[1])
+        kb1_mesh, kb2_mesh = np.meshgrid(kb1, kb2, indexing="ij")
+        kx = (kb1_mesh * reciprocal_vectors[0][0] + kb2_mesh * reciprocal_vectors[1][0]).ravel()
+        ky = (kb1_mesh * reciprocal_vectors[0][1] + kb2_mesh * reciprocal_vectors[1][1]).ravel()
+    return kx, ky, normb1, normb2
 
 def lorentzian(v: np.ndarray, v0: float, I: float, w: float) -> np.ndarray:
     """
@@ -182,13 +236,12 @@ def _sorted_bands_on_mesh(
         Number of bands (orbitals per unit cell).
     """
     reciprocal_vectors = np.array(lattice.reciprocal_vectors())
-    kb1_grid, kb2_grid, _, _ = MK(reciprocal_vectors, nmesh_k)
+    kx, ky, _, _ = MK(reciprocal_vectors, nmesh_k)
 
     bands = []
-    for kb1 in kb1_grid:
-        for kb2 in kb2_grid:
-            solver.set_wave_vector([kb1, kb2])
-            bands.append(solver.eigenvalues)
+    for kxi, kyi in zip(kx, ky):
+        solver.set_wave_vector([kxi, kyi])
+        bands.append(solver.eigenvalues)
     bands = np.array(bands)
     n_bands = bands.shape[1]
     return np.sort(bands, axis=None), n_bands
@@ -310,17 +363,16 @@ def plot_kdosMP(
     if reciprocal_vectors.shape[0] == 2:
         print(f"{fg.RED}{hl.BOLD}Please wait. The DOS calculation can take time for 2D systems{hl.OFF}")
 
-    kb1_grid, kb2_grid, normb1, normb2 = MK(reciprocal_vectors, nmesh_k)
+    kx, ky, normb1, normb2 = MK(reciprocal_vectors, nmesh_k)
 
     norms = np.array([normb1, normb2])
     for i, v in enumerate(reciprocal_vectors):
         print(f"b{i + 1:1d} = {np.array2string(v, formatter={'float_kind': '{:8.2f}'.format})}. Norm = {norms[i]:.1f} nm-1")
 
     bands = []
-    for kb1 in kb1_grid:
-        for kb2 in kb2_grid:
-            solver.set_wave_vector([kb1, kb2])
-            bands.append(solver.eigenvalues)
+    for kxi, kyi in zip(kx, ky):
+        solver.set_wave_vector([kxi, kyi])
+        bands.append(solver.eigenvalues)
     bands = np.array(bands)
     n_bands = bands.shape[1]
     bands = np.sort(bands, axis=None)
@@ -329,7 +381,7 @@ def plot_kdosMP(
         
     Emin, Emax = bands.min(), bands.max()
     Egrid = np.linspace(Emin - 1, Emax + 1, nmesh_E)
-    nkp = len(kb1_grid) * len(kb2_grid)
+    nkp = len(kx)
     print(f"Number of k-points = {nkp} ({nmesh_k[0]} x {nmesh_k[1]} grid)")
 
     dos = sum_signals(Egrid, bands, HWHM, broadening=broadening) / nkp
@@ -947,3 +999,54 @@ def plot_bloch_wavefunctions_stack(
     if FigName is not None:
         save_fig(str(Path(saveFig_path) / f"{FigName}.png"), fig)
     plt.show()
+
+def plot_kmesh(
+    lattice: "pb.Lattice",
+    nmesh_k: tuple[int, int] = (12, 12),
+    decorate: bool = True,
+    saveFig_path: str = ".",
+    FigName: str | None = None,
+) -> None:
+    """
+    Overlay a Monkhorst-Pack k-point mesh on the Brillouin zone.
+
+    Parameters
+    ----------
+    lattice : pb.Lattice
+        Lattice of the model (used to get the reciprocal vectors and to draw
+        the Brillouin zone via `lattice.plot_brillouin_zone`).
+    nmesh_k : tuple of int, optional
+        Number of k-points along each reciprocal direction. Use a coarse
+        mesh here (e.g. the default (12, 12)) to see individual points; the
+        much finer meshes used for the DOS or the Fermi level (e.g.
+        (250, 250)) would just look like a filled area.
+    decorate : bool, optional
+        Passed to `lattice.plot_brillouin_zone`: whether to label the
+        high-symmetry points. Default is True.
+    saveFig_path : str, optional
+        Folder where the figure is saved. Default is the current folder.
+    FigName : str or None, optional
+        File name (without extension) to save the figure. Default is None
+        (not saved).
+
+    Returns
+    -------
+    None
+        Displays the Brillouin zone with the sampled k-points overlaid.
+    """
+    reciprocal_vectors = np.array(lattice.reciprocal_vectors())
+
+    kx, ky, _, _ = MK(reciprocal_vectors, nmesh_k)
+    if reciprocal_vectors.shape[0] == 2:
+        kx, ky = _fold_to_first_bz_symmetric(kx, ky, reciprocal_vectors, nmesh_k)
+
+    lattice.plot_brillouin_zone(decorate=decorate)
+    fig = plt.gcf()
+    ax = plt.gca()
+    ax.scatter(kx, ky, s=8, color="#2c8586", zorder=3)
+
+    ax.margins(0.10)
+    plt.tight_layout()
+    # for i in range(len(kx)):
+    #     ax.annotate(str(i), (kx[i], ky[i]), fontsize=6, color="black",
+    #                 xytext=(2, 2), textcoords="offset points")

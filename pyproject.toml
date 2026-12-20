@@ -1,6 +1,6 @@
 [project]
 name = "pyphyschemtools"
-version = "0.13.0"
+version = "0.14.0"
 description = "A comprehensive Python toolbox for physical chemistry and cheminformatics"
 authors = [{name = "Romuald POTEAU, LPCNO", email = "romuald.poteau@utoulouse.fr"}]
 readme = "README.md"
@@ -31,6 +31,8 @@ dependencies = [
     "pybinding-dev",    # tight-binding calculations (imported as `pybinding`); used by TB.py
     "pymatgen",         # Materials analysis for VASP, band structures, and crystallography
     "pyvis",            # (Pyvis) Interactive network graph visualizations (molecular connectivity)
+    "pywebview; sys_platform != 'linux'",       # Native desktop window around an HTML page
+    "pywebview[qt]; sys_platform == 'linux'",
     "qrcode",           # Generates QR codes (useful for linking notebooks to physical samples)
     "requests",         # Standard library for making HTTP/API calls to online chemical databases
     "rdkit",            # Open-source cheminformatics for SMILES, fingerprints, and 3D descriptors
@@ -111,7 +113,7 @@ ManipCell = "pyphyschemtools.quantumChem_corner.wrappers:manip_cell"
 ThermoWithVASP = "pyphyschemtools.quantumChem_corner.wrappers:thermo_vasp"
 vibVASP = "pyphyschemtools.quantumChem_corner.wrappers:vib_vasp"
 sel4vibVASP = "pyphyschemtools.quantumChem_corner.wrappers:sel4vib_vasp"
-selectLOBSTER = "pyphyschemtools.quantumChem_corner.wrappers:select_lobster"
+selectLOBSTER_legacy = "pyphyschemtools.quantumChem_corner.wrappers:select_lobster"
 
 # pip management
 pipManagement = "pyphyschemtools.utils.pipManagement:run"
@@ -119,4 +121,4 @@ pipManagement = "pyphyschemtools.utils.pipManagement:run"
 # notebook formatting: labels and frames of the styled boxes
 add_labels_styles = "pyphyschemtools.utils.add_labels_styles:main"
 
-selectlobster = "pyphyschemtools.lobster_select:main" 
+selectlobster = "pyphyschemtools.select_lobster:main" 

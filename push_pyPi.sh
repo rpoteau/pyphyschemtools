@@ -24,6 +24,7 @@ PYPROJECT="pyproject.toml"
 DIST_DIR="dist"
 
 project_name="pyphyschemtools"
+cp docs/source/theoryDocs/SelectLobster.md pyphyschemtools/SelectLobster.md
 
 USER_COMMENT="$1"
 

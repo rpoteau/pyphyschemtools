@@ -72,15 +72,20 @@ __all__ = [
     "PdosSpec",
     "SelectLobsterInput",
     "DoscarAtomBlock",
-    "LobsterSelect",
+    "SelectLobster",
     "read_doscar",
     "read_charge_lobster",
     "read_pair_list",
     "read_outcar_electron_count",
+    "read_outcar_gap",
+    "read_lobster_spilling",
     "find_band_edge",
     "resolve_custom_window",
     "custom_band_window_metrics",
     "format_atomic_population_table",
+    "charge_anomaly_lines",
+    "oxidation_score_sum_lines",
+    "bond_order_coverage_lines",
     "format_electron_summary",
     "format_magnetic_moment_table",
     "format_fragment_table",
@@ -98,6 +103,13 @@ __all__ = [
     "write_pdos_cohp_plot_script",
     "jmol_coupling_lines",
     "write_jmol_data_files",
+    "lobster_settings_lines",
+    "atom_descriptor_table",
+    "read_valences",
+    "read_oxidation_scores",
+    "read_icohplist_pairs",
+    "read_icobilist_pairs",
+    "TRANSITION_METALS",
     "read_atom_map",
     "read_outcar_energy",
     "read_reactions",
@@ -160,6 +172,15 @@ except ImportError:
         RED = "\033[91m"
         BOLD = "\033[1m"
         OFF = "\033[0m"
+
+
+# Light grey (256-color palette) for the secondary lines of the report, such as the
+# alpha and beta lines of the pDOS analyses. Change the number to adjust the shade.
+GREY = "\033[38;5;243m"
+
+# Width of the rules and centered titles of the text report; the widest table
+# (Atomic Population) sets it.
+REPORT_WIDTH = 111
 
 
 def _count_decimal_places(token: str) -> int:
@@ -235,7 +256,7 @@ def _extract_zip_if_needed(path: Path) -> Path:
     """
     if not (path.is_file() and path.suffix.lower() == ".zip"):
         return path
-    tmp_dir = Path(tempfile.mkdtemp(prefix="lobster_select_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="select_lobster_"))
     atexit.register(shutil.rmtree, tmp_dir, ignore_errors=True)
     with zipfile.ZipFile(path) as zf:
         zf.extractall(tmp_dir)
@@ -553,6 +574,9 @@ class CohpHeader:
     n_bands_f: int = 0
     n_bands_f_smearing: int = 0
     decimal_places: int = 5
+    gsw: float = 0.2
+    n_bands_int: int = -1
+    n_bands_int_smearing: int = -1
 
     @classmethod
     def from_file(cls, path: str | Path, gsw: float = 0.2) -> "CohpHeader":
@@ -593,8 +617,26 @@ class CohpHeader:
             e_start=e_start, e_end=e_end, e_fermi=e_fermi,
             pair_labels=pair_labels, energies=energies, delta_e=delta_e,
             n_bands_f=n_bands_f, n_bands_f_smearing=n_bands_f_smearing,
-            decimal_places=decimal_places,
+            decimal_places=decimal_places, gsw=gsw,
+            n_bands_int=n_bands_f, n_bands_int_smearing=n_bands_f_smearing,
         )
+
+    def set_integration_level(self, shift: float) -> None:
+        """Integrate the pDOS up to ``e_fermi + shift`` instead of ``e_fermi``.
+
+        Only the integration of the projected DOS (populations, charges,
+        electron counts, band centers of the occupied window) uses this
+        level; the COHP integration and every energy reference keep the
+        Fermi level of VASP.
+
+        Parameters
+        ----------
+        shift : float
+            Offset in eV from the Fermi level (positive: above it).
+        """
+        level = self.e_fermi + shift
+        self.n_bands_int = int(np.sum(self.energies <= level))
+        self.n_bands_int_smearing = int(np.sum(self.energies <= level + self.gsw))
 
     def read_data(self, path: str | Path) -> np.ndarray:
         """Read the per-band COHP/COOP data block of this file.
@@ -924,9 +966,10 @@ class SelectLobsterInput:
     zeff : dict
         Element symbol (upper case) -> effective valence charge, from
         ``ZEFF`` directives.
-    gaussian_width : float
+    gaussian_width : float or None
         Gaussian smearing half-width in eV, from the ``GAUSSIAN``
-        directive (default 0.2 eV if absent).
+        directive. None if absent: `SelectLobster.read_inputs` then takes
+        the value used by LOBSTER (``lobsterout``/``lobsterin``).
     plot_emin, plot_emax : float or None
         Default energy-axis bounds for a combined plot, from the
         ``EMIN``/``EMAX`` directives (a new "PLOT" section, so far
@@ -939,7 +982,7 @@ class SelectLobsterInput:
         self.analysis_specs: list[AnalysisSpec] = []
         self.pdos_specs: list[PdosSpec] = []
         self.zeff: dict[str, float] = {}
-        self.gaussian_width: float = 0.2
+        self.gaussian_width: float | None = None
         self.plot_emin: float | None = None
         self.plot_emax: float | None = None
 
@@ -1187,7 +1230,7 @@ def read_charge_lobster(
         Loewdin) charge. The Mulliken column is independent from, and a
         useful cross-check against, the pDOS-integration-derived
         ``charge``/``charge_smearing`` columns of
-        `LobsterSelect.charges`.
+        `SelectLobster.charges`.
     """
     if column not in ("mulliken", "loewdin"):
         raise ValueError(f"column must be 'mulliken' or 'loewdin', got {column!r}")
@@ -1201,7 +1244,7 @@ def read_charge_lobster(
 
 
 _OUTCAR_ELECTRON_RE = re.compile(
-    r"number of electron\s+([-0-9.]+)\s+magnetization\s+([-0-9.]+)"
+    r"number of electron\s+([-0-9.]+)\s+magnetization[ \t]*([-0-9.]*)"
 )
 
 
@@ -1232,7 +1275,71 @@ def read_outcar_electron_count(path: str | Path) -> tuple[float, float] | None:
             match = m
     if match is None:
         return None
-    return float(match.group(1)), float(match.group(2))
+    magnetization = match.group(2)
+    return float(match.group(1)), float(magnetization) if magnetization else 0.0
+
+
+_OUTCAR_BAND_RE = re.compile(r"^\s*\d+\s+(-?\d+\.\d+)\s+(\d+\.\d+)\s*$")
+MID_GAP_MIN_GAP = 0.5  # eV; a smaller HOMO-LUMO gap is not treated as a gap
+
+
+def read_outcar_gap(path: str | Path, n_spin: int = 1) -> dict | None:
+    """HOMO, LUMO and Fermi level of the last step of a VASP OUTCAR.
+
+    The band energies and occupations that follow the last ``E-fermi``
+    line are scanned over all k-points and spin channels. The system is
+    called non-metallic when no occupation is fractional and the LUMO lies
+    above the HOMO by at least ``MID_GAP_MIN_GAP``.
+
+    Parameters
+    ----------
+    path : str or Path
+        OUTCAR, plain or gzip-compressed.
+    n_spin : int, default 1
+        1 for spin-unpolarized (occupations up to 2), 2 for spin-polarized.
+
+    Returns
+    -------
+    dict or None
+        ``e_fermi``, ``homo``, ``lumo``, ``gap`` (eV), ``metallic`` (bool),
+        or None when the file holds no band block after an ``E-fermi`` line.
+    """
+    lines = _read_lines(path)
+    start = None
+    for i, line in enumerate(lines):
+        if "E-fermi" in line:
+            start = i
+    if start is None:
+        return None
+    e_fermi = float(lines[start].split("E-fermi :")[1].split()[0])
+    occ_max = 2.0 if n_spin == 1 else 1.0
+    energies, occupations = [], []
+    in_block = False
+    for line in lines[start + 1:]:
+        if "band No." in line:
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        m = _OUTCAR_BAND_RE.match(line)
+        if m:
+            energies.append(float(m.group(1)))
+            occupations.append(float(m.group(2)) / occ_max)
+        else:
+            in_block = False
+    if not energies:
+        return None
+    e = np.asarray(energies)
+    occ = np.asarray(occupations)
+    fractional = bool(np.any((occ > 0.02) & (occ < 0.98)))
+    occupied, empty = e[occ >= 0.98], e[occ <= 0.02]
+    if fractional or occupied.size == 0 or empty.size == 0:
+        return {"e_fermi": e_fermi, "homo": float("nan"), "lumo": float("nan"),
+                "gap": float("nan"), "metallic": True}
+    homo, lumo = float(occupied.max()), float(empty.min())
+    gap = lumo - homo
+    return {"e_fermi": e_fermi, "homo": homo, "lumo": lumo, "gap": gap,
+            "metallic": gap < MID_GAP_MIN_GAP}
 
 
 def _orbital_kind(label: str) -> str:
@@ -1252,11 +1359,11 @@ def _band_metrics(dos: np.ndarray, header: "CohpHeader") -> dict[str, float]:
     """Band center/width and integrated DOS for one DOS curve (any atom
     or group of atoms), with and without the Fermi-smearing window.
 
-    Shared by `LobsterSelect.compute_pdos` (whole-fragment curves) and
-    `LobsterSelect.per_atom_band_center_f` (one curve per atom, for the
+    Shared by `SelectLobster.compute_pdos` (whole-fragment curves) and
+    `SelectLobster.per_atom_band_center_f` (one curve per atom, for the
     jMol "Band Centers" recall).
     """
-    n_f, n_fs = header.n_bands_f, header.n_bands_f_smearing
+    n_f, n_fs = header.n_bands_int, header.n_bands_int_smearing
     d_e = header.delta_e
     energies = header.energies
     absd = np.abs(dos)
@@ -1279,7 +1386,7 @@ def _band_metrics(dos: np.ndarray, header: "CohpHeader") -> dict[str, float]:
 # Main entry point
 # ---------------------------------------------------------------------------
 
-class LobsterSelect:
+class SelectLobster:
     """Reproduces selectLOBSTER's core (Phase 1) analysis in Python.
 
     Parameters
@@ -1302,6 +1409,16 @@ class LobsterSelect:
     core_surface_file : str or Path, optional
         Path to a CoreSurfaceAtoms.dat-style file, needed only if the
         control file uses ``CORE``/``SURFACE`` selectors.
+    compute_coop : bool, default False
+        Also read and integrate COOP.
+    ef_mid_gap : bool, default True
+        For a non-metallic system, integrate the pDOS up to the middle of
+        the HOMO-LUMO gap instead of the Fermi level of VASP (see
+        `SelectLobster.apply_mid_gap`).
+    auto_run : bool, default True
+        Run the whole analysis when the object is created. Give False to
+        change a setting first (``compute_coop``, ``ef_mid_gap``) and call
+        `run` afterwards.
 
     Notes
     -----
@@ -1313,16 +1430,20 @@ class LobsterSelect:
 
     Examples
     --------
-    >>> run = LobsterSelect(
+    >>> Ru13L = SelectLobster(
     ...     structure_file="CONTCAR",
     ...     control_file="selectLOBSTER.in",
     ...     lobster_dir=".",
     ... )
-    >>> run.run()
-    >>> run.charges.head()
+    >>> Ru13L.charges.head()
+
+    >>> # Change a setting before the analysis:
+    >>> Ru13L = SelectLobster("CONTCAR", "selectLOBSTER.in", ".", auto_run=False)
+    >>> Ru13L.compute_coop = True
+    >>> Ru13L.run()
 
     >>> # A zipped LOBSTER directory works the same way:
-    >>> run = LobsterSelect(
+    >>> Ru13L = SelectLobster(
     ...     structure_file="CONTCAR",
     ...     control_file="selectLOBSTER.in",
     ...     lobster_dir="EtAc-LOBSTER.zip",
@@ -1336,6 +1457,8 @@ class LobsterSelect:
         lobster_dir: str | Path,
         core_surface_file: str | Path | None = None,
         compute_coop: bool = False,
+        ef_mid_gap: bool = True,
+        auto_run: bool = True,
     ) -> None:
         lobster_dir = _extract_zip_if_needed(Path(lobster_dir))
         # COOP is never plotted (COHP is the only property actually used --
@@ -1363,6 +1486,7 @@ class LobsterSelect:
         self.coop_data: np.ndarray | None = None
         self.icohp: np.ndarray | None = None
         self.icoop: np.ndarray | None = None
+        self.icobi: np.ndarray | None = None
         self.total_dos: np.ndarray | None = None
         self.atom_blocks: list[DoscarAtomBlock] | None = None
         self.cohp_coop_profiles: dict[int, pd.DataFrame] = {}
@@ -1370,8 +1494,13 @@ class LobsterSelect:
         self.charges: pd.DataFrame | None = None
         self.fragment_charges: pd.DataFrame | None = None
         self.outcar_electron_count: tuple[float, float] | None = None
+        self.ef_mid_gap = ef_mid_gap
+        self.gaussian_from_input = True
+        self.mid_gap: dict | None = None
         self.mos: MolecularOrbitals | None = None
         self.timings: dict[str, float] = {}
+        if auto_run:
+            self.run()
 
     # -- reading -----------------------------------------------------------
 
@@ -1398,6 +1527,16 @@ class LobsterSelect:
         )
         # control file is parsed once GAUSSIAN is known, so headers can use the right smearing width
         self.read_control()
+        self.gaussian_from_input = self.control.gaussian_width is not None
+        if not self.gaussian_from_input:
+            sigma = read_lobster_smearing(self.lobster_dir)
+            if sigma is None:
+                raise FileNotFoundError(
+                    "no GAUSSIAN directive in the control file and no Gaussian smearing "
+                    f"width found in lobsterout or lobsterin in {self.lobster_dir}: "
+                    "add the missing file or a 'GAUSSIAN width' line to the control file."
+                )
+            self.control.gaussian_width = sigma
         if self.clip_to_structure:
             for spec in self.control.pdos_specs:
                 spec.max_atom = self.structure.n_atoms
@@ -1417,6 +1556,31 @@ class LobsterSelect:
             self.outcar_electron_count = None
             return
         self.outcar_electron_count = read_outcar_electron_count(path)
+
+    def apply_mid_gap(self) -> None:
+        """Integrate the pDOS up to the middle of the HOMO-LUMO gap.
+
+        Active by default; switched off by ``ef_mid_gap=False`` (CLI:
+        ``--ef-no-mid-gap``). VASP puts the Fermi level of a molecule or of
+        an insulator anywhere in the gap, often just above the HOMO, so
+        that a broadened HOMO peak is cut when the pDOS is integrated up to
+        it. The shift is applied only for a non-metallic system whose gap
+        is read from OUTCAR; `self.mid_gap` then holds the details
+        (``homo``, ``lumo``, ``gap``, ``e_fermi``, ``shift``), else None.
+        """
+        self.mid_gap = None
+        if not self.ef_mid_gap:
+            return
+        try:
+            path = _find_lobster_file(self.lobster_dir, "OUTCAR")
+            info = read_outcar_gap(path, self.cohp_header.n_spin)
+        except (FileNotFoundError, OSError, ValueError):
+            return
+        if info is None or info["metallic"]:
+            return
+        info["shift"] = 0.5 * (info["homo"] + info["lumo"]) - info["e_fermi"]
+        self.cohp_header.set_integration_level(info["shift"])
+        self.mid_gap = info
 
     def read_cohp_coop(self) -> None:
         """Read COHPCAR.lobster (always) and, only if ``self.compute_coop``,
@@ -1439,9 +1603,11 @@ class LobsterSelect:
                 f"rerunning LOBSTER.{color.OFF}"
             )
         self.cohp_data = self.cohp_header.read_data(cohp_path)
+        self.apply_mid_gap()
         n_pairs = self.cohp_header.n_pairs - 1
         icohp_path = _find_lobster_file(self.lobster_dir, "ICOHPLIST.lobster")
         self.icohp = read_pair_list(icohp_path, self.cohp_header.n_spin, n_pairs)
+        self.icobi = self._read_icobi_pairs(n_pairs)
 
         if self.compute_coop:
             coop_path = _find_lobster_file(self.lobster_dir, "COOPCAR.lobster")
@@ -1449,6 +1615,26 @@ class LobsterSelect:
             self.coop_data = self.coop_header.read_data(coop_path)
             icoop_path = _find_lobster_file(self.lobster_dir, "ICOOPLIST.lobster")
             self.icoop = read_pair_list(icoop_path, self.coop_header.n_spin, n_pairs)
+
+    def _read_icobi_pairs(self, n_pairs: int) -> np.ndarray | None:
+        """ICOBI of the pairs of the COHP analysis, or None if not usable.
+
+        ``ICOBILIST.lobster`` is optional. It is used only if it lists the
+        same atom pairs, in the same order, as ``COHPCAR.lobster``.
+        """
+        try:
+            path = _find_lobster_file(self.lobster_dir, "ICOBILIST.lobster")
+            listed = read_icobilist_pairs(path, self.cohp_header.n_spin)
+            values = read_pair_list(path, self.cohp_header.n_spin, n_pairs)
+        except (FileNotFoundError, OSError, ValueError, IndexError):
+            return None
+        labels = self.cohp_header.pair_labels
+        if len(listed) != len(labels):
+            return None
+        for (_, i1, _, i2, _), a1, a2 in zip(labels, listed["atom1"], listed["atom2"]):
+            if (i1, i2) != (a1, a2):
+                return None
+        return values
 
     def read_dos(self) -> None:
         self.total_dos, self.atom_blocks = read_doscar(
@@ -1548,6 +1734,10 @@ class LobsterSelect:
                 "cohp_read": -i_cohp_read,
                 "cohp_read_per_interaction": -i_cohp_read / n_sel if n_sel else 0.0,
             }
+            if self.icobi is not None:
+                i_cobi_read = sum(self.icobi[:, p].sum() for p in sel)
+                integrated["cobi_read"] = i_cobi_read
+                integrated["cobi_read_per_interaction"] = i_cobi_read / n_sel if n_sel else 0.0
             if self.compute_coop:
                 i_coop_calc = d_e / 2.0 * np.sum(coop_profile[1:n_f] + coop_profile[0: n_f - 1])
                 i_coop_read = sum(self.icoop[:, p].sum() for p in sel)
@@ -1576,7 +1766,8 @@ class LobsterSelect:
         ``dos_beta`` (beta omitted for a spin-unpolarized run), and
         ``attrs`` holding integrated DOS, band centers and bandwidths
         (with and without the Fermi-smearing window), for each spin and
-        their average.
+        their average and for their sum (``"sum"``, the band moments of the
+        alpha + beta DOS).
         """
         header = self.cohp_header
         n_spin = header.n_spin
@@ -1591,6 +1782,7 @@ class LobsterSelect:
                 metrics["beta"] = band_metrics(dos_beta)
                 avg = {k: (metrics["alpha"][k] + metrics["beta"][k]) / 2.0 for k in metrics["alpha"]}
                 metrics["average"] = avg
+                metrics["sum"] = band_metrics(dos_alpha + dos_beta)
             df = pd.DataFrame(cols)
             df.attrs["comment"] = comment
             df.attrs["legend"] = legend
@@ -1704,7 +1896,7 @@ class LobsterSelect:
             the same file.
         """
         header = self.cohp_header
-        n_f, n_fs = header.n_bands_f, header.n_bands_f_smearing
+        n_f, n_fs = header.n_bands_int, header.n_bands_int_smearing
         d_e = header.delta_e
         n_spin = header.n_spin
         zeff = self.control.zeff
@@ -1732,7 +1924,7 @@ class LobsterSelect:
                     dos_band = block.dos[:, orb_idx, ispin]
                     no_smear = _trapezoid(dos_band, n_f) * d_e / 2.0
                     smear = _trapezoid(dos_band, n_fs) * d_e / 2.0
-                    sign = -1.0 if ispin == 0 else 1.0  # magmom = beta - alpha, matching the Fortran
+                    sign = 1.0 if ispin == 0 else -1.0  # magmom = alpha - beta, as VASP
                     pop[kind][0] += no_smear
                     pop[kind][1] += smear
                     mag[kind][0] += sign * no_smear
@@ -2000,7 +2192,7 @@ def pdos_band_edge(
     Parameters
     ----------
     df : pandas.DataFrame
-        One entry of ``LobsterSelect.pdos_profiles`` (not the ``"total"``
+        One entry of ``SelectLobster.pdos_profiles`` (not the ``"total"``
         entry, which has no single well-defined orbital manifold).
     n_atoms : int
         Number of atoms actually selected for this pDOS set. Use the
@@ -2089,7 +2281,7 @@ def custom_band_window_metrics(
     Parameters
     ----------
     df : pandas.DataFrame
-        One entry of ``LobsterSelect.pdos_profiles``.
+        One entry of ``SelectLobster.pdos_profiles``.
     spec : PdosSpec
         The set's own control-file directive.
     n_atoms : int
@@ -2154,109 +2346,339 @@ def custom_band_window_metrics(
 # Atomic population / magnetic moment summary tables
 # ---------------------------------------------------------------------------
 
-def _banner(title: str, char: str = "-", width: int = 88) -> list[str]:
+def _banner(title: str, char: str = "-", width: int = REPORT_WIDTH) -> list[str]:
     """A three-line ``char``-ruled, centered section banner, `width` columns wide."""
     return [char * width, title.center(width), char * width]
 
 
-def format_atomic_population_table(charges: pd.DataFrame) -> str:
-    """Format the per-atom s/p/d population and charge recall table.
+def format_atomic_population_table(
+    charges: pd.DataFrame,
+    descriptors: pd.DataFrame | None = None,
+    show_wo_smearing: bool = False,
+) -> str:
+    """Format the per-atom population and charge recall table.
 
-    Reproduces the original Fortran tool's "Atomic Population" table:
-    one column block without the Gaussian-smearing window and one with
-    it, side by side (each headed "w.o. smearing"/"w. smearing", as in
-    the original), with a totals row (summed over all atoms) at the
-    bottom. If ``charges`` has a ``charge_lobster`` column (``self.charges``
-    carries it only when ``CHARGE.lobster`` was found -- see
-    `LobsterSelect.compute_charges_magnetic_moments`), a trailing
-    "LOBSTER" column recalls LOBSTER's own Mulliken charge for each
-    atom, as an independent cross-check of the two pDOS-integration
-    columns to its left.
+    The block "w. smearing" (s, p, d, total population and charge, from the
+    pDOS integrated with the Gaussian smearing window) is always shown. The
+    block "w.o. smearing" is added with ``show_wo_smearing``. If
+    ``charges`` has a ``charge_lobster`` column, LOBSTER's own Mulliken
+    charge follows, as an independent cross-check. If ``descriptors`` is
+    given (see `atom_descriptor_table`), the table ends with the LOBSTER
+    valence, the oxidation score, the number of contacts, the sum and
+    the mean of their -ICOHP in eV, the sum of their ICOBI and the far
+    valence (valence minus that sum). A missing value is shown as ``-``.
+    A totals row sums the populations and the charges.
 
     Parameters
     ----------
     charges : pandas.DataFrame
-        `LobsterSelect.charges`.
+        `SelectLobster.charges`.
+    descriptors : pandas.DataFrame, optional
+        Output of `atom_descriptor_table`, indexed by the atom number.
+    show_wo_smearing : bool, default False
+        Also show the block computed without the smearing window.
 
     Returns
     -------
     str
     """
-    width = 88
     has_lobster = "charge_lobster" in charges.columns
-    # Built by hand, not via `_banner`, to match the original Fortran's own
-    # line order: rule, title, the "w.o./w. smearing" label line (no rule
-    # between it and the title), then a rule before the s/p/d header.
-    lines = ["-" * width, "Atomic Population".center(width)]
-    # Each block ("s p d Total (charge)", matching the per-atom row's own
-    # field widths below) is 39 columns wide; center the two smearing
-    # labels over them, offset by the 5-wide atom-index column + its
-    # trailing space, with the same 3-space gap used between blocks.
-    lines.append(" " * 5 + "w.o. smearing".center(39) + " " * 3 + "w. smearing".center(39))
-    lines.append("-" * width)
-    header_line = (
-        f"{'':>4} {'s':>6} {'p':>6} {'d':>6} {'Total':>8} {'(charge)':>9}   "
-        f"{'s':>6} {'p':>6} {'d':>6} {'Total':>8} {'(charge)':>9}"
-    )
+    extras = descriptors is not None
+    block_w = 39
+    n_blocks = 2 if show_wo_smearing else 1
+    body_w = 8 + n_blocks * block_w + (n_blocks - 1) * 3
     if has_lobster:
-        header_line += f"   {'LOBSTER':>7}"
-    lines.append(header_line)
-    for _, r in charges.iterrows():
-        line = (
-            f"{int(r['atom']):>4} {r['pop_s']:6.2f} {r['pop_p']:6.2f} {r['pop_d']:6.2f} "
-            f"{r['pop_total']:8.2f} ({r['charge']:7.2f})   "
-            f"{r['pop_s_smearing']:6.2f} {r['pop_p_smearing']:6.2f} {r['pop_d_smearing']:6.2f} "
-            f"{r['pop_total_smearing']:8.2f} ({r['charge_smearing']:7.2f})"
+        body_w += 3 + 7
+    if extras:
+        body_w += 2 + 7 + 2 + 5 + 2 + 4 + 2 + 8 + 2 + 8 + 2 + 10 + 2 + 7 + 2 + 6
+    width = max(REPORT_WIDTH, body_w)
+
+    def block(r: "pd.Series | pd.DataFrame", suffix: str, fmt: str = "{:6.2f}", tot_fmt: str = "{:8.2f}") -> str:
+        return (
+            f"{fmt.format(r['pop_s' + suffix])} {fmt.format(r['pop_p' + suffix])} "
+            f"{fmt.format(r['pop_d' + suffix])} {tot_fmt.format(r['pop_total' + suffix])} "
+            f"({r['charge' + suffix]:7.2f})"
         )
+
+    def cell(value: float, fmt: str, w: int) -> str:
+        return f"{'-':>{w}}" if pd.isna(value) else format(value, fmt).rjust(w)
+
+    # Built by hand, not via `_banner`, to match the original Fortran's own
+    # line order: rule, title, the smearing label line (no rule between it
+    # and the title), then a rule before the column header.
+    title = "Atomic Descriptors" if extras else "Atomic Population (Mulliken)"
+    lines = ["-" * width, title.center(width)]
+    labels = " " * 8
+    if show_wo_smearing:
+        labels += "w.o. smearing".center(block_w) + " " * 3
+        labels += "w. smearing".center(block_w)
+    elif extras:
+        labels += "Mulliken Population".center(block_w)
+    else:
+        labels += "w. smearing".center(block_w)
+    if has_lobster:
+        labels += " " * (3 + 7)
+    lines.append(labels
+                 + (f"  {'valence':>7}  {'ox':>5}  {'cn':>4}  {'-ICOHPs':>8}  {'-ICOHPm':>8}  {'-ICOHPm':>10}  {'ICOBIs':>7}  {'Vfar':>6}"
+                    if extras else ""))
+    if extras:
+        lines.append(" " * (len(labels) + 2 + 7 + 2 + 5 + 2 + 4)
+                     + f"  {'eV':>8}  {'eV':>8}  {'kcal.mol-1':>10}  {'bond order':^15}")
+    lines.append("-" * width)
+    one_block = f"{'s':>6} {'p':>6} {'d':>6} {'Total':>8} {'(charge)':>9}"
+    header = f"{'':>7} " + "   ".join([one_block] * n_blocks)
+    if has_lobster:
+        header += f"   {'LOBSTER':>7}"
+    lines.append(header)
+    for _, r in charges.iterrows():
+        atom = int(r["atom"])
+        parts = []
+        if show_wo_smearing:
+            parts.append(block(r, ""))
+        parts.append(block(r, "_smearing"))
+        line = f"{str(r['symbol']):<2} {atom:>3}. " + "   ".join(parts)
         if has_lobster:
             line += f"   {r['charge_lobster']:7.2f}"
+        if extras:
+            d = descriptors.loc[atom] if atom in descriptors.index else None
+            if d is None:
+                d = pd.Series(dtype=float)
+            n_cont = d.get("n_contacts", np.nan)
+            line += (
+                "  " + cell(d.get("valence", np.nan), ".2f", 7)
+                + "  " + cell(d.get("oxidation_score", np.nan), ".2f", 5)
+                + "  " + cell(n_cont, ".0f", 4)
+                + "  " + cell(d.get("-icohp_sum / eV", np.nan), ".1f", 8)
+                + "  " + cell(d.get("-icohp_mean / eV", np.nan), ".1f", 8)
+                + "  " + cell(ev_to_kcal_per_mol(d.get("-icohp_mean / eV", np.nan)), ".1f", 10)
+                + "  " + cell(d.get("icobi_sum", np.nan), ".2f", 7)
+                + "  " + cell(d.get("valence_far", np.nan), ".2f", 6)
+            )
         lines.append(line)
     lines.append("-" * width)
-    sum_cols = ["pop_s", "pop_p", "pop_d", "pop_total", "charge",
-                "pop_s_smearing", "pop_p_smearing", "pop_d_smearing",
-                "pop_total_smearing", "charge_smearing"]
+    sum_cols = ["pop_s", "pop_p", "pop_d", "pop_total", "charge"]
+    sum_cols += [c + "_smearing" for c in sum_cols]
     if has_lobster:
         sum_cols.append("charge_lobster")
     tot = charges[sum_cols].sum()
-    totals_line = (
-        f"{'':>4} {tot['pop_s']:6.1f} {tot['pop_p']:6.1f} {tot['pop_d']:6.1f} "
-        f"{tot['pop_total']:8.1f} ({tot['charge']:7.2f})   "
-        f"{tot['pop_s_smearing']:6.1f} {tot['pop_p_smearing']:6.1f} {tot['pop_d_smearing']:6.1f} "
-        f"{tot['pop_total_smearing']:8.1f} ({tot['charge_smearing']:7.2f})"
-    )
+    parts = []
+    if show_wo_smearing:
+        parts.append(block(tot, "", "{:6.1f}", "{:8.1f}"))
+    parts.append(block(tot, "_smearing", "{:6.1f}", "{:8.1f}"))
+    totals_line = f"{'':>7} " + "   ".join(parts)
     if has_lobster:
         totals_line += f"   {tot['charge_lobster']:7.2f}"
+    if extras and "oxidation_score" in descriptors:
+        ox = descriptors["oxidation_score"].to_numpy(dtype=float)
+        if np.isfinite(ox).any():
+            ox_sum = round(float(np.nansum(ox)), 2) + 0.0
+            totals_line += "  " + " " * 7 + "  " + cell(ox_sum, ".2f", 5)
     lines.append(totals_line)
     return "\n".join(lines)
 
 
-def format_electron_summary(run: "LobsterSelect") -> str:
-    """Total electron count, electronic spilling and total magnetic
-    moment, "EF only" and "EF+smearing", below the Atomic Population
-    table -- reproduces the original Fortran's own
-    ``totalNumberOfElectrons`` printout (its own formats: electron
-    counts to 1 decimal, spilling to 2, magnetic moment to 1).
+CHARGE_ANOMALY_THRESHOLD = 0.05
 
-    Uses the "total" entry of `LobsterSelect.pdos_profiles` (its own
-    alpha/beta/average ``band_metrics``, set by `compute_pdos`) for the
-    integrated electron counts, and ``run.outcar_electron_count`` (read
-    from OUTCAR) as the VASP reference for the spilling percentage --
-    omitted if OUTCAR wasn't found.
+
+def charge_anomaly_lines(
+    run: "SelectLobster", threshold: float = CHARGE_ANOMALY_THRESHOLD
+) -> list[str]:
+    """Red warning lines when the total pDOS charge departs from LOBSTER's.
+
+    Compares the sum over the atoms of the charge integrated here (column
+    ``charge_smearing``, the one printed in the population table) with the
+    sum of LOBSTER's Mulliken charges. A difference larger than `threshold`
+    (in `e`) is flagged as an anomaly, most often caused by a ``GAUSSIAN``
+    width that does not match the smearing used by LOBSTER.
+
+    Parameters
+    ----------
+    run : SelectLobster
+        A run whose charges were computed.
+    threshold : float, default 0.05
+        Largest tolerated absolute difference, in `e`.
+
+    Returns
+    -------
+    list of str
+        The message lines, empty when the charges agree or when LOBSTER's
+        charges are not available.
+    """
+    charges = run.charges
+    if charges is None or "charge_lobster" not in charges.columns:
+        return []
+    total = float(charges["charge_smearing"].sum())
+    total_lobster = float(charges["charge_lobster"].sum())
+    diff = total - total_lobster
+    if not np.isfinite(diff) or abs(diff) <= threshold:
+        return []
+    sigma = run.control.gaussian_width
+    sigma_lobster = read_lobster_smearing(run.lobster_dir)
+    head = (f"{color.RED}Anomaly: the total charge ({total:.2f} e) differs from the total Mulliken "
+            f"charge of LOBSTER ({total_lobster:.2f} e) by {diff:+.2f} e (threshold {threshold:g} e).{color.OFF}")
+    user_value_differs = (run.gaussian_from_input and sigma_lobster is not None
+                          and abs(sigma - sigma_lobster) > 1e-9)
+    if user_value_differs:
+        tail = (f"GAUSSIAN ({sigma:g} eV) in the selectlobster input differs from the smearing of "
+                f"LOBSTER ({sigma_lobster:g} eV): remove the directive to use the value of LOBSTER.")
+    elif run.gaussian_from_input:
+        tail = (f"GAUSSIAN ({sigma:g} eV) matches the smearing of LOBSTER, so the charges are expected "
+                "to agree: try another value of GAUSSIAN in the selectlobster input.")
+    else:
+        tail = (f"GAUSSIAN ({sigma:g} eV) was read from LOBSTER, so the charges are expected to agree: "
+                "try defining another value of GAUSSIAN in the selectlobster input.")
+    return [head, f"{color.RED}{tail}{color.OFF}"]
+
+
+OS_SUM_THRESHOLD = 0.05
+
+
+BOND_ORDER_COVERAGE_WARNING = 0.90
+
+
+def bond_order_coverage_lines(
+    atoms_table: "pd.DataFrame | None",
+    threshold: float = BOND_ORDER_COVERAGE_WARNING,
+) -> list[str]:
+    """Share of the total bond order that the listed contacts carry.
+
+    The valence of an atom is the sum of its bond orders with all the
+    other atoms, and the ICOBI sum of its contacts counts only the pairs
+    of the ``cohpGenerator`` lines. Summed over the atoms, both count
+    every pair twice, so their ratio is the share of the total bond order
+    that the listed pairs carry. Below `threshold` the line is yellow and
+    a wider distance range is suggested.
+
+    Parameters
+    ----------
+    atoms_table : pandas.DataFrame or None
+        Output of `atom_descriptor_table`.
+    threshold : float, default 0.90
+        Coverage under which the line is highlighted.
+
+    Returns
+    -------
+    list of str
+        One line, or nothing when the valences or the ICOBI are missing.
+    """
+    if atoms_table is None or not {"valence", "icobi_sum"} <= set(atoms_table.columns):
+        return []
+    both = atoms_table[["valence", "icobi_sum"]].dropna()
+    total = float(both["valence"].sum())
+    if both.empty or total <= 0.0:
+        return []
+    listed = float(both["icobi_sum"].sum())
+    share = listed / total
+    line = (f"Bond order of the listed contacts: {listed:.1f} of {total:.1f} "
+            f"(sum of the valences), {100.0 * share:.0f} %")
+    if share < threshold:
+        return [f"{color.YELLOW}{line}{color.OFF}",
+                f"{color.YELLOW}The other pairs are not in the cohpGenerator lines: a wider "
+                f"distance range includes them.{color.OFF}"]
+    return [line]
+
+
+def oxidation_score_sum_lines(
+    run: "SelectLobster",
+    atoms_table: "pd.DataFrame | None",
+    threshold: float = OS_SUM_THRESHOLD,
+) -> list[str]:
+    """Flag a sum of the oxidation scores that departs from the total charge.
+
+    The ab initio oxidation scores of Reitz, Mueller and Dronskowski
+    redistribute the electrons of the system, so their sum must equal the
+    total charge of the system (0 for a neutral one), like the sum of the
+    Mulliken charges of LOBSTER. A larger discrepancy than `threshold`
+    (in `e`) is flagged in red.
+
+    Parameters
+    ----------
+    run : SelectLobster
+        A run whose charges were computed.
+    atoms_table : pandas.DataFrame or None
+        Output of `atom_descriptor_table`.
+    threshold : float, default 0.05
+        Largest tolerated absolute difference, in `e`.
+
+    Returns
+    -------
+    list of str
+        The red warning lines, empty when the sum is consistent or when the
+        scores are not available. The sum itself is printed at the bottom of
+        the ``ox`` column of the Atomic Descriptors table.
+    """
+    if atoms_table is None or "oxidation_score" not in atoms_table:
+        return []
+    scores = atoms_table["oxidation_score"].to_numpy(dtype=float)
+    if not np.isfinite(scores).any():
+        return []
+    total = float(np.nansum(scores))
+    charges = run.charges
+    total_lobster = None
+    if charges is not None and "charge_lobster" in charges.columns:
+        total_lobster = float(charges["charge_lobster"].sum())
+    ref = 0.0 if total_lobster is None else total_lobster
+    if abs(total - ref) > threshold:
+        return [f"{color.RED}Anomaly: the sum of the oxidation scores ({round(total, 2) + 0.0:.2f} e) "
+                f"differs from the total Mulliken charge of LOBSTER ({round(ref, 2) + 0.0:.2f} e) "
+                f"by more than {threshold:g} e.{color.OFF}",
+                f"{color.RED}The sum should match the total charge of the system: check the "
+                f"OxidationScores.lobster file.{color.OFF}"]
+    return []
+
+
+def read_lobster_spilling(lobster_dir: str | Path) -> list[tuple[float, float]]:
+    """Absolute total and charge spilling (%) of LOBSTER, one tuple per spin.
+
+    Read from ``lobsterout``; an empty list when the file or the lines are
+    missing.
+    """
+    try:
+        text = "\n".join(_read_lines(_find_lobster_file(lobster_dir, "lobsterout")))
+    except (FileNotFoundError, OSError):
+        return []
+    found = re.findall(
+        r"abs\. total\s+spilling:\s*([0-9.]+)%\s*abs\. charge spilling:\s*([0-9.]+)%", text)
+    return [(float(t), float(c)) for t, c in found]
+
+
+def format_electron_summary(run: "SelectLobster") -> str:
+    """Total electron count and total magnetic moment below the Atomic
+    Population table, for the two integration limits.
+
+    The limit is the Fermi level of VASP, or the middle of the HOMO-LUMO
+    gap (word "midgap" in blue) when `SelectLobster.apply_mid_gap` shifted
+    it. The percentage in parentheses is the integrated number of
+    electrons minus the VASP electron count, over that count, times 100
+    (omitted without OUTCAR). The absolute charge spilling of LOBSTER,
+    read from ``lobsterout``, is recalled below.
     """
     total = run.pdos_profiles["total"].attrs["band_metrics"]
     n_spin = run.cohp_header.n_spin
     n_elect = run.outcar_electron_count[0] if run.outcar_electron_count is not None else None
+    blue = getattr(color, "BLUE", "\033[94m")
+    midgap = f"{blue}midgap{color.OFF}"
+    shifted = run.mid_gap is not None
+    labels = (
+        ("EF + " + midgap + " only" if shifted else "EF only", "integrated_dos_fermi"),
+        ("EF + " + midgap + " + smearing" if shifted else "EF+smearing", "integrated_dos_smearing"),
+    )
 
     lines = []
-    for label, key in (("EF only", "integrated_dos_fermi"), ("EF+smearing", "integrated_dos_smearing")):
+    for label, key in labels:
         i_alpha = total["alpha"][key]
         i_beta = total["beta"][key] if n_spin == 2 else 0.0
+        n_total = i_alpha + i_beta
         lines.append(f"-----> {label}")
-        lines.append(f"Total number of electrons: {i_alpha + i_beta:7.1f}")
+        text = f"Total number of electrons: {n_total:7.1f}"
         if n_elect:
-            lines.append(f"Electronic spilling: {100.0 * (i_alpha + i_beta - n_elect) / n_elect:6.2f}%")
+            text += f" (%spilling: {round(100.0 * (n_total - n_elect) / n_elect, 1) + 0.0:.1f})"
+        lines.append(text)
         if n_spin == 2:
-            lines.append(f"Total magnetic moment: {-i_alpha + i_beta:6.1f}")
+            lines.append(f"Total magnetic moment: {i_alpha - i_beta:6.1f}")
+    for spin, (_, chg) in enumerate(read_lobster_spilling(run.lobster_dir), start=1):
+        suffix = f" (spin {spin})" if n_spin == 2 else ""
+        lines.append(f"LOBSTER spilling{suffix}: abs. charge {chg:.2f} %")
     return "\n".join(lines)
 
 
@@ -2282,6 +2704,358 @@ def read_lobster_smearing(lobster_dir: str | Path) -> float | None:
     return None
 
 
+def lobster_settings_lines(lobster_dir: str | Path) -> list[str]:
+    """Summary of the LOBSTER run, in a simplified format.
+
+    The settings come from ``lobsterin`` (energy window and step, basis set
+    and functions, smearing, decimals, bonds, other keywords) and a few
+    facts from ``lobsterout`` (version, threads, spilling, wall time).
+    Nothing is printed for a file that cannot be found.
+
+    Parameters
+    ----------
+    lobster_dir : str or Path
+        Directory with the LOBSTER output files.
+
+    Returns
+    -------
+    list of str
+        The lines to print, empty if neither file is available.
+    """
+    lobster_dir = Path(lobster_dir)
+
+    def read(name: str) -> str:
+        try:
+            return _find_lobster_file(lobster_dir, name).read_text(errors="replace")
+        except (FileNotFoundError, OSError):
+            return ""
+
+    text_in, text_out = read("lobsterin"), read("lobsterout")
+    if not text_in and not text_out:
+        return []
+
+    values: dict[str, list[str]] = {}
+    basis: list[str] = []
+    bonds: list[str] = []
+    others: list[str] = []
+    handled = {"cohpstartenergy", "cohpendenergy", "cohpsteps", "basisset",
+               "gaussiansmearingwidth", "usedecimalplaces"}
+    for raw in text_in.splitlines():
+        line = re.split(r"[!#]", raw, maxsplit=1)[0].strip()
+        if not line:
+            continue
+        tokens = line.split()
+        key = tokens[0].lower()
+        if key in handled:
+            values[key] = tokens[1:]
+        elif key == "basisfunctions":
+            basis.append(" ".join(tokens[1:]))
+        elif key == "cohpgenerator":
+            low = [t.lower() for t in tokens]
+            try:
+                r1, r2 = tokens[low.index("from") + 1], tokens[low.index("to") + 1]
+                types = [tokens[i + 1] for i, t in enumerate(low) if t == "type"]
+                bonds.append(f"{'-'.join(types)} {r1}-{r2} A")
+            except (ValueError, IndexError):
+                bonds.append(" ".join(tokens[1:]))
+        else:
+            others.append(" ".join(tokens))
+
+    lines = ["LOBSTER settings (lobsterin, simplified)"]
+    first = text_out.splitlines()[0].strip() if text_out else ""
+    threads = re.search(r"using (\d+) threads", text_out)
+    if first.startswith("LOBSTER"):
+        lines.append(f"  version:        {first}" + (f", {threads.group(1)} threads" if threads else ""))
+    if "basisset" in values:
+        lines.append(f"  basis set:      {values['basisset'][0]}")
+    if basis:
+        lines.append(f"  basis functions: {' | '.join(basis)}")
+    window = [values.get(k, ["?"])[0] for k in ("cohpstartenergy", "cohpendenergy")]
+    if "cohpstartenergy" in values or "cohpendenergy" in values:
+        steps = values.get("cohpsteps", [""])[0]
+        extra = ""
+        if steps.isdigit() and window[0] != "?" and window[1] != "?":
+            try:
+                extra = f", {steps} points (step {(float(window[1]) - float(window[0])) / int(steps):.4f} eV)"
+            except ValueError:
+                extra = ""
+        lines.append(f"  energy window: {window[0]} to {window[1]} eV{extra}")
+    sigma = read_lobster_smearing(lobster_dir)
+    lines.append("  smearing:       "
+                 + (f"Gaussian, {sigma:g} eV" if sigma is not None else "not found (tetrahedron?)"))
+    lines.append(f"  decimal places: {values['usedecimalplaces'][0] if 'usedecimalplaces' in values else '5 (default)'}")
+    if bonds:
+        lines.append(f"  bonds ({len(bonds)}):     " + "; ".join(bonds))
+    if others:
+        lines.append("  other keywords: " + ", ".join(others))
+    spill = re.findall(r"abs\. total\s+spilling:\s*([0-9.]+)%\s*abs\. charge spilling:\s*([0-9.]+)%",
+                       text_out)
+    if spill:
+        shown = "; ".join(f"spin {i}: {t}% total, {c}% charge" for i, (t, c) in enumerate(spill, 1))
+        lines.append(f"  spilling:       {shown}")
+    wall = re.search(r"finished in\s+(\d+) h\s+(\d+) min\s+(\d+) s", text_out)
+    if wall:
+        lines.append(f"  wall time:      {wall.group(1)} h {wall.group(2)} min {wall.group(3)} s")
+    return lines
+
+
+# Elements of the d block: the d-band center is only meaningful for them.
+TRANSITION_METALS = frozenset(
+    "Sc Ti V Cr Mn Fe Co Ni Cu Zn Y Zr Nb Mo Tc Ru Rh Pd Ag Cd "
+    "La Hf Ta W Re Os Ir Pt Au Hg Ac Rf Db Sg Bh Hs Mt Ds Rg Cn".split()
+)
+
+
+def read_valences(path: str | Path, n_atoms: int) -> np.ndarray:
+    """Total valence of each atom from ``Valences.lobster``.
+
+    The orbital valences (IDOV) of an atom are summed over its basis
+    functions and over the spin channels.
+
+    Parameters
+    ----------
+    path : str or Path
+        ``Valences.lobster``.
+    n_atoms : int
+        Number of atoms.
+
+    Returns
+    -------
+    numpy.ndarray, shape (n_atoms,)
+        Total valence, NaN for an atom that is not in the file.
+    """
+    total = np.full(n_atoms, np.nan)
+    current = None
+    for line in _read_lines(path):
+        tokens = line.split()
+        if tokens and tokens[0].lower() == "total":
+            continue  # per-atom total row, already the sum of the orbital rows
+        if len(tokens) >= 4 and tokens[0].isdigit() and tokens[1].isalpha():
+            current = int(tokens[0]) - 1
+            if not 0 <= current < n_atoms:
+                current = None
+                continue
+            total[current] = 0.0
+            values = tokens[3:]
+        elif current is not None and len(tokens) >= 2:
+            values = tokens[1:]
+        else:
+            continue
+        try:
+            total[current] += sum(float(v) for v in values)
+        except ValueError:
+            continue
+    return total
+
+
+def read_oxidation_scores(path: str | Path, n_atoms: int) -> np.ndarray:
+    """Oxidation score of each atom from ``OxidationScores.lobster``.
+
+    Parameters
+    ----------
+    path : str or Path
+    n_atoms : int
+
+    Returns
+    -------
+    numpy.ndarray, shape (n_atoms,)
+        NaN for an atom that is not in the file.
+    """
+    scores = np.full(n_atoms, np.nan)
+    for line in _read_lines(path):
+        tokens = line.split()
+        if len(tokens) >= 3 and tokens[0].isdigit() and tokens[1].isalpha():
+            index = int(tokens[0]) - 1
+            if 0 <= index < n_atoms:
+                try:
+                    scores[index] = float(tokens[2])
+                except ValueError:
+                    pass
+    return scores
+
+
+def read_icohplist_pairs(path: str | Path, n_spin: int) -> pd.DataFrame:
+    """Atoms, distance and integrated COHP of each pair of ``ICOHPLIST.lobster``.
+
+    Handles the layout of LOBSTER 6 (both spins in columns of one block)
+    and the older one (one block per spin).
+
+    Parameters
+    ----------
+    path : str or Path
+    n_spin : int
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns ``atom1``, ``atom2`` (1-indexed), ``distance`` / Angstrom and
+        ``icohp`` / eV, summed over the spins.
+    """
+    return _read_integrated_pairs(path, n_spin, "icohp")
+
+
+def read_icobilist_pairs(path: str | Path, n_spin: int) -> pd.DataFrame:
+    """Atoms, distance and integrated COBI of each pair of ``ICOBILIST.lobster``.
+
+    The integrated COBI at the Fermi level is the bond order of the pair.
+    Same layouts as `read_icohplist_pairs`.
+
+    Parameters
+    ----------
+    path : str or Path
+    n_spin : int
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns ``atom1``, ``atom2`` (1-indexed), ``distance`` / Angstrom and
+        ``icobi``, summed over the spins.
+    """
+    return _read_integrated_pairs(path, n_spin, "icobi")
+
+
+def _read_integrated_pairs(path: str | Path, n_spin: int, name: str) -> pd.DataFrame:
+    """Shared reader of ``ICOHPLIST.lobster`` and ``ICOBILIST.lobster``."""
+    rows = [t for t in (l.split() for l in _read_lines(path))
+            if len(t) >= 8 and t[0].isdigit()]
+    label = re.compile(r"^[A-Za-z]+(\d+)$")
+    records = []
+    n_pairs = len(rows)
+    blocks = 1
+    if n_spin == 2 and n_pairs % 2 == 0 and all(len(t) == len(rows[0]) for t in rows):
+        # old layout: the same pair list written twice, once per spin
+        first = [t[1:3] for t in rows[: n_pairs // 2]]
+        second = [t[1:3] for t in rows[n_pairs // 2:]]
+        if first == second:
+            blocks = 2
+    n_unique = n_pairs // blocks
+    for p in range(n_unique):
+        tokens = rows[p]
+        m1, m2 = label.match(tokens[1]), label.match(tokens[2])
+        if not (m1 and m2):
+            continue
+        if blocks == 2:
+            icohp = float(tokens[-1]) + float(rows[p + n_unique][-1])
+        else:
+            icohp = sum(float(v) for v in tokens[len(tokens) - n_spin:])
+        records.append((int(m1.group(1)), int(m2.group(1)), float(tokens[3]), icohp))
+    return pd.DataFrame(records, columns=["atom1", "atom2", "distance", name])
+
+
+def atom_descriptor_table(run: "SelectLobster") -> pd.DataFrame:
+    """One row per atom with the descriptors that LOBSTER gives, for ML or Jmol.
+
+    Columns: element, role (core or surface, from ``CoreSurfaceAtoms.dat``
+    when there is one), Mulliken and Loewdin charges, magnetic moment,
+    total valence, oxidation score, and the statistics of the integrated
+    -COHP of the contacts of the atom (number, sum, mean, strongest,
+    weakest). For the atoms of a transition metal only, the d-band center
+    relative to the Fermi level (window of the BandC_F of the report) and
+    the number of d electrons below the Fermi level; both are left empty
+    for the other elements, since a d band is not defined for them. The
+    files that are missing give empty columns.
+
+    Parameters
+    ----------
+    run : SelectLobster
+        A run that has been completed (charges and pDOS are needed).
+
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by the atom number, from 1.
+    """
+    n_atoms = run.structure.n_atoms
+    charges = run.charges
+    table = pd.DataFrame(index=np.arange(1, n_atoms + 1))
+    table.index.name = "atom"
+    table["element"] = list(run.structure.symbols)
+    role = np.full(n_atoms, "", dtype=object)
+    if run.core_surface is not None:
+        role[np.asarray(run.core_surface.core, dtype=int) - 1] = "core"
+        role[np.asarray(run.core_surface.surface, dtype=int) - 1] = "surface"
+    table["role"] = role
+    nan = np.full(n_atoms, np.nan)
+    table["q_mulliken / e"] = (
+        charges["charge_lobster"].to_numpy() if "charge_lobster" in charges else nan)
+    table["q_loewdin / e"] = (
+        charges["charge_loewdin_lobster"].to_numpy()
+        if "charge_loewdin_lobster" in charges else nan)
+    table["magmom / muB"] = charges["magmom"].to_numpy() if "magmom" in charges else nan
+
+    for column, name, reader in (
+        ("valence", "Valences.lobster", read_valences),
+        ("oxidation_score", "OxidationScores.lobster", read_oxidation_scores),
+    ):
+        try:
+            table[column] = reader(_find_lobster_file(run.lobster_dir, name), n_atoms)
+        except (FileNotFoundError, OSError, ValueError, IndexError):
+            table[column] = nan
+
+    contacts = ["n_contacts", "-icohp_sum / eV", "-icohp_mean / eV",
+                "-icohp_max / eV", "-icohp_min / eV"]
+    for column in contacts:
+        table[column] = np.nan
+    try:
+        pairs = read_icohplist_pairs(
+            _find_lobster_file(run.lobster_dir, "ICOHPLIST.lobster"), run.cohp_header.n_spin)
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        pairs = pd.DataFrame(columns=["atom1", "atom2", "distance", "icohp"])
+    if len(pairs):
+        long = pd.concat([
+            pairs[["atom1", "icohp"]].rename(columns={"atom1": "atom"}),
+            pairs[["atom2", "icohp"]].rename(columns={"atom2": "atom"}),
+        ])
+        long["bond"] = -long["icohp"]
+        stats = long.groupby("atom")["bond"].agg(["count", "sum", "mean", "max", "min"])
+        stats.columns = contacts
+        table.update(stats)
+        table["n_contacts"] = table["n_contacts"].fillna(0)
+
+    bond_orders = ["icobi_sum", "icobi_mean", "icobi_max"]
+    for column in bond_orders:
+        table[column] = np.nan
+    try:
+        cobi = read_icobilist_pairs(
+            _find_lobster_file(run.lobster_dir, "ICOBILIST.lobster"), run.cohp_header.n_spin)
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        cobi = pd.DataFrame(columns=["atom1", "atom2", "distance", "icobi"])
+    if len(cobi):
+        long = pd.concat([
+            cobi[["atom1", "icobi"]].rename(columns={"atom1": "atom"}),
+            cobi[["atom2", "icobi"]].rename(columns={"atom2": "atom"}),
+        ])
+        stats = long.groupby("atom")["icobi"].agg(["sum", "mean", "max"])
+        stats.columns = bond_orders
+        table.update(stats)
+    # The valence is the sum of the ICOBI with all the other atoms, so the
+    # difference with the contacts of the lines is the bond order with the
+    # atoms that they do not list (second neighbours, ...). NaN when the
+    # valences or the bond orders are missing.
+    table["valence_far"] = table["valence"] - table["icobi_sum"]
+
+    table["d_center / eV"] = np.nan
+    table["d_electrons"] = np.nan
+    header = run.cohp_header
+    for i, block in enumerate(run.atom_blocks):
+        if run.structure.symbols[i].capitalize() not in TRANSITION_METALS:
+            continue
+        d_cols = [k for k, orb in enumerate(block.orbitals)
+                  if orb.upper().lstrip("0123456789").startswith("D")]
+        if not d_cols:
+            continue
+        dos = block.dos[:, d_cols, :].sum(axis=1)  # shape (n_bands, n_spin)
+        total = _band_metrics(dos.sum(axis=1), header)
+        table.loc[i + 1, "d_center / eV"] = total["band_center_fermi_window"] - header.e_fermi
+        table.loc[i + 1, "d_electrons"] = total["integrated_dos_fermi"]
+    return table
+
+
+def format_atom_table(table: pd.DataFrame) -> str:
+    """Fixed-width text of `atom_descriptor_table`, empty cells shown as ``-``."""
+    return table.to_string(float_format=lambda x: f"{x:.3f}", na_rep="-")
+
+
 def band_center_scan(
     df: pd.DataFrame,
     e_fermi: float,
@@ -2299,7 +3073,7 @@ def band_center_scan(
     Parameters
     ----------
     df : pandas.DataFrame
-        One entry of ``LobsterSelect.pdos_profiles``.
+        One entry of ``SelectLobster.pdos_profiles``.
     e_fermi : float
         Fermi energy / eV (same scale as ``df['energy']``).
     emax_offsets : tuple of float
@@ -2339,7 +3113,7 @@ def band_center_scan(
 
 
 def format_band_center_scan(
-    run: "LobsterSelect",
+    run: "SelectLobster",
     emax_offsets: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0),
     tol: float = 0.01,
 ) -> str:
@@ -2383,7 +3157,7 @@ def format_band_center_scan(
     return "\n".join(lines)
 
 
-def format_convergence_report(run: "LobsterSelect", max_step_over_sigma: float = 1.0 / 3.0) -> str:
+def format_convergence_report(run: "SelectLobster", max_step_over_sigma: float = 1.0 / 3.0) -> str:
     """Numerical-convergence diagnostics for the pDOS/pCOHP energy grid.
 
     Reports the energy grid and decimals, the step/smearing ratio, the
@@ -2395,7 +3169,7 @@ def format_convergence_report(run: "LobsterSelect", max_step_over_sigma: float =
 
     Parameters
     ----------
-    run : LobsterSelect
+    run : SelectLobster
         A run whose COHP/COOP profiles were computed.
     max_step_over_sigma : float, default 1/3
         Empirical limit on step / Gaussian width above which a warning
@@ -2450,40 +3224,66 @@ def format_convergence_report(run: "LobsterSelect", max_step_over_sigma: float =
     return "\n".join(lines)
 
 
-def format_fragment_table(frag: pd.DataFrame) -> str:
+def format_fragment_table(frag: pd.DataFrame, show_wo_smearing: bool = False) -> str:
     """Format the PDOSADD fragment summary, two lines per fragment.
 
     Line 1 is the set number and the full control-file directive; line 2
     is a compact recall of, in this order: electron count, charge and
-    magnetic moment without smearing, the same with smearing, and
-    LOBSTER's own electron count and charge (each group only if the
-    corresponding columns exist).
+    magnetic moment without smearing (only if `show_wo_smearing`), the
+    same with smearing, and LOBSTER's own electron count and charge (each
+    group only if the corresponding columns exist).
+
+    Parameters
+    ----------
+    frag : pandas.DataFrame
+        `SelectLobster.fragment_charges`.
+    show_wo_smearing : bool, default False
+        Also print the group without smearing (``--print-wo-smearing``).
     """
-    width = 88
+    width = REPORT_WIDTH
     lines = ["-" * width, "Fragment Analysis".center(width), "-" * width]
     has_mag = "magmom" in frag
     has_lob = "n_electrons_lobster" in frag
     for _, r in frag.iterrows():
         lines.append(f"{int(r['set']):>2}: {r['comment']}")
-        parts = [
-            f"w.o. smearing: N {r['n_electrons']:7.2f} Q {r['charge']:5.2f}"
-            + (f" mu {r['magmom']:5.2f}" if has_mag else ""),
-            f"w. smearing: N {r['n_electrons_smearing']:7.2f} Q {r['charge_smearing']:5.2f}"
+        parts = []
+        if show_wo_smearing:
+            parts.append(
+                f"w.o. smearing: Ne {r['n_electrons']:7.2f} Q {r['charge']:5.2f}"
+                + (f" mu {r['magmom']:5.2f}" if has_mag else "")
+            )
+        label = "w. smearing: " if show_wo_smearing else ""
+        parts += [
+            f"{label}Ne {r['n_electrons_smearing']:7.2f} Q {r['charge_smearing']:5.2f}"
             + (f" mu {r['magmom_smearing']:5.2f}" if has_mag else ""),
         ]
         if has_lob:
-            parts.append(f"LOBSTER: N {r['n_electrons_lobster']:7.2f} Q {r['charge_lobster']:5.2f}")
+            parts.append(f"LOBSTER: Ne {r['n_electrons_lobster']:7.2f} Q {r['charge_lobster']:5.2f}")
         lines.append("    " + " | ".join(parts))
     return "\n".join(lines)
 
 
-def format_magnetic_moment_table(charges: pd.DataFrame) -> str | None:
+def format_magnetic_moment_table(
+    charges: pd.DataFrame,
+    show_wo_smearing: bool = False,
+    vasp_magnetization: float | None = None,
+) -> str | None:
     """Format the per-atom s/p/d magnetic-moment recall table.
+
+    Only the block computed with smearing is printed by default. The
+    moments are alpha - beta, as in the OUTCAR magnetization printed on
+    the last line.
 
     Parameters
     ----------
     charges : pandas.DataFrame
-        `LobsterSelect.charges`.
+        `SelectLobster.charges`.
+    show_wo_smearing : bool, default False
+        Also print the block computed without smearing
+        (``--print-wo-smearing``).
+    vasp_magnetization : float, optional
+        Total magnetization read from the OUTCAR, printed under the totals
+        with two decimals.
 
     Returns
     -------
@@ -2492,33 +3292,31 @@ def format_magnetic_moment_table(charges: pd.DataFrame) -> str | None:
     """
     if "magmom" not in charges:
         return None
-    width = 88
-    # Same layout as the Atomic Population table: rule, title, smearing
-    # labels centered over each 29-column block, rule, column header.
-    lines = ["-" * width, "Magnetic Moment".center(width)]
-    lines.append(" " * 5 + "w.o. smearing".center(29) + " " * 3 + "w. smearing".center(29))
-    lines.append("-" * width)
-    lines.append(
-        f"{'':>4} {'s':>6} {'p':>6} {'d':>6} {'Total':>8}   "
-        f"{'s':>6} {'p':>6} {'d':>6} {'Total':>8}"
-    )
-    for _, r in charges.iterrows():
-        lines.append(
-            f"{int(r['atom']):>4} {r['magmom_s']:6.3f} {r['magmom_p']:6.3f} {r['magmom_d']:6.3f} "
-            f"{r['magmom']:8.3f}   "
-            f"{r['magmom_s_smearing']:6.3f} {r['magmom_p_smearing']:6.3f} {r['magmom_d_smearing']:6.3f} "
-            f"{r['magmom_smearing']:8.3f}"
+    width = REPORT_WIDTH
+    blocks = [("magmom_s", "magmom_p", "magmom_d", "magmom")]
+    if not show_wo_smearing:
+        blocks = []
+    blocks.append(tuple(c + "_smearing" for c in ("magmom_s", "magmom_p", "magmom_d", "magmom")))
+
+    def row_text(r: "pd.Series") -> str:
+        return "   ".join(
+            f"{round(r[a], 2) + 0.0:6.2f} {round(r[b], 2) + 0.0:6.2f} "
+            f"{round(r[c], 2) + 0.0:6.2f} {round(r[d], 2) + 0.0:8.2f}" for a, b, c, d in blocks
         )
+
+    lines = ["-" * width, "Magnetic Moment (alpha - beta)".center(width)]
+    if show_wo_smearing:
+        lines.append(" " * 5 + "w.o. smearing".center(29) + " " * 3 + "w. smearing".center(29))
     lines.append("-" * width)
-    tot = charges[["magmom_s", "magmom_p", "magmom_d", "magmom",
-                    "magmom_s_smearing", "magmom_p_smearing", "magmom_d_smearing",
-                    "magmom_smearing"]].sum()
-    lines.append(
-        f"{'':>4} {tot['magmom_s']:6.3f} {tot['magmom_p']:6.3f} {tot['magmom_d']:6.3f} "
-        f"{tot['magmom']:8.3f}   "
-        f"{tot['magmom_s_smearing']:6.3f} {tot['magmom_p_smearing']:6.3f} {tot['magmom_d_smearing']:6.3f} "
-        f"{tot['magmom_smearing']:8.3f}"
-    )
+    lines.append(f"{'':>4} " + "   ".join(f"{'s':>6} {'p':>6} {'d':>6} {'Total':>8}" for _ in blocks))
+    for _, r in charges.iterrows():
+        lines.append(f"{int(r['atom']):>4} {row_text(r)}")
+    lines.append("-" * width)
+    cols = [c for block in blocks for c in block]
+    tot = charges[cols].sum()
+    lines.append(f"{'':>4} {row_text(tot)}")
+    if vasp_magnetization is not None:
+        lines.append(f"VASP magnetization: {vasp_magnetization:.2f}")
     return "\n".join(lines)
 
 
@@ -2552,11 +3350,11 @@ def _jmol_section(title: str, data_file: str, lo: float, hi: float) -> list[str]
     ]
 
 
-def _plotc_keys(run: "LobsterSelect") -> list[int]:
+def _plotc_keys(run: "SelectLobster") -> list[int]:
     """Plain (non-PDOSADD) pDOS set indices with ``PLOTC`` set.
 
     ``PLOTC`` on a PDOSADD set is skipped (not supported -- see
-    `LobsterSelect.per_atom_band_center_f`), rather than raising.
+    `SelectLobster.per_atom_band_center_f`), rather than raising.
     """
     return [
         k for k in run.pdos_profiles
@@ -2566,7 +3364,7 @@ def _plotc_keys(run: "LobsterSelect") -> list[int]:
     ]
 
 
-def jmol_coupling_lines(run: "LobsterSelect") -> list[str]:
+def jmol_coupling_lines(run: "SelectLobster") -> list[str]:
     """Build the "jMol coupling" recall block for the CLI summary.
 
     Two kinds of ready-to-paste Jmol script: one coloring atoms by
@@ -2576,7 +3374,7 @@ def jmol_coupling_lines(run: "LobsterSelect") -> list[str]:
     to -- and, one per pDOS set with ``PLOTC`` set in the control file,
     one coloring atoms by that set's own atom-resolved band center
     (BandC_F0, computed from each atom's own DOS over the set's
-    orbitals -- see `LobsterSelect.per_atom_band_center_f`), masked to
+    orbitals -- see `SelectLobster.per_atom_band_center_f`), masked to
     that set's own fragment (blue = lowest/deepest, red = highest/
     closest to E_Fermi). Both RANGE bounds are computed from this run's
     own data, not fixed constants. The data file name, ``bc<nnn>F-EF.dat``
@@ -2621,7 +3419,7 @@ def jmol_coupling_lines(run: "LobsterSelect") -> list[str]:
     return lines
 
 
-def write_jmol_data_files(run: "LobsterSelect", output_dir: Path) -> None:
+def write_jmol_data_files(run: "SelectLobster", output_dir: Path) -> None:
     """Write the per-atom ``.dat`` files that `jmol_coupling_lines`'s
     recall scripts ``load()`` -- plain, one value per line, in atom order.
 
@@ -2723,15 +3521,15 @@ def plot_cohp_coop(df: pd.DataFrame, template: str = "plotly_white"):
     COHP is the only property ever drawn: COOP is a different quantity
     the user doesn't analyze, so it is never overlaid here even when it
     was computed (``df`` may still carry a ``"coop"`` column if
-    `LobsterSelect` was run with ``compute_coop=True``; use it
+    `SelectLobster` was run with ``compute_coop=True``; use it
     numerically if wanted, but it isn't plotted).
 
     Parameters
     ----------
     df : pandas.DataFrame
-        One entry of ``LobsterSelect.cohp_coop_profiles`` (columns
+        One entry of ``SelectLobster.cohp_coop_profiles`` (columns
         ``energy``, ``cohp``; metadata in ``df.attrs``, as set by
-        `LobsterSelect.compute_cohp_coop_profiles`).
+        `SelectLobster.compute_cohp_coop_profiles`).
     template : str, default "plotly_white"
         Plotly template name.
 
@@ -2775,10 +3573,10 @@ def plot_pdos(df: pd.DataFrame, template: str = "plotly_white"):
     Parameters
     ----------
     df : pandas.DataFrame
-        One entry of ``LobsterSelect.pdos_profiles`` (columns
+        One entry of ``SelectLobster.pdos_profiles`` (columns
         ``energy``, ``dos_alpha`` and, for a spin-polarized run,
         ``dos_beta``; metadata in ``df.attrs``, as set by
-        `LobsterSelect.compute_pdos`). ``dos_beta`` is already sign-
+        `SelectLobster.compute_pdos`). ``dos_beta`` is already sign-
         flipped (negative) for display, as in the original tool.
     template : str, default "plotly_white"
         Plotly template name.
@@ -2818,7 +3616,7 @@ def plot_pdos(df: pd.DataFrame, template: str = "plotly_white"):
 
 
 def plot_all_pdos(
-    run: "LobsterSelect", pdos_keys: list[int | str] | None = None, template: str = "plotly_white",
+    run: "SelectLobster", pdos_keys: list[int | str] | None = None, template: str = "plotly_white",
 ):
     """Build one interactive Plotly figure overlaying every pDOS set.
 
@@ -2837,7 +3635,7 @@ def plot_all_pdos(
 
     Parameters
     ----------
-    run : LobsterSelect
+    run : SelectLobster
         A completed run (``run.run()`` already called).
     pdos_keys : list of int or "total", optional
         Which entries of ``run.pdos_profiles`` to draw. Default: all of
@@ -2879,7 +3677,7 @@ def plot_all_pdos(
 
 
 def plot_all_cohp(
-    run: "LobsterSelect", cohp_keys: list[int] | None = None, template: str = "plotly_white",
+    run: "SelectLobster", cohp_keys: list[int] | None = None, template: str = "plotly_white",
 ):
     """Build one interactive Plotly figure overlaying every COHP analysis.
 
@@ -2890,7 +3688,7 @@ def plot_all_cohp(
 
     Parameters
     ----------
-    run : LobsterSelect
+    run : SelectLobster
         A completed run (``run.run()`` already called).
     cohp_keys : list of int, optional
         Which entries of ``run.cohp_coop_profiles`` to draw. Default: all of them.
@@ -2928,7 +3726,7 @@ def plot_all_cohp(
 
 
 def plot_pdos_cohp_html(
-    run: "LobsterSelect",
+    run: "SelectLobster",
     pdos_keys: list[int | str] | None = None,
     cohp_keys: list[int] | None = None,
     template: str = "plotly_white",
@@ -2949,7 +3747,7 @@ def plot_pdos_cohp_html(
 
     Parameters
     ----------
-    run : LobsterSelect
+    run : SelectLobster
         A completed run (``run.run()`` already called).
     pdos_keys : list of int or "total", optional
         Default: every entry of ``run.pdos_profiles``, ``"total"`` included.
@@ -3025,7 +3823,7 @@ def plot_pdos_cohp_html(
 
 
 def plot_pdos_cohp_figure(
-    run: "LobsterSelect",
+    run: "SelectLobster",
     pdos_keys: list[int | str],
     cohp_keys: list[int] | None = None,
     e_min: float | None = None,
@@ -3058,7 +3856,7 @@ def plot_pdos_cohp_figure(
 
     Parameters
     ----------
-    run : LobsterSelect
+    run : SelectLobster
         A completed run (``run.run()`` already called).
     pdos_keys : list of int or "total"
         Which entries of ``run.pdos_profiles`` to overlay as colored
@@ -3140,7 +3938,7 @@ def plot_pdos_cohp_figure(
         interpolate=True, color="0.5", alpha=0.3,
     )
     ax_pdos.plot(total_curve, energy, color="black", lw=1.0, label="Total DOS")
-    spin_key = "alpha" if run.cohp_header.n_spin == 1 else "average"
+    spin_key = "alpha" if run.cohp_header.n_spin == 1 else "sum"
     for i, k in enumerate(pdos_keys):
         spec = run.control.pdos_specs[k - 1] if isinstance(k, int) else None
         color = resolve_pdos_color(spec.color if spec is not None else None, i)
@@ -3178,7 +3976,7 @@ def plot_pdos_cohp_figure(
     return fig, ((ax_cohp, ax_pdos) if ax_cohp is not None else ax_pdos)
 
 
-def build_cohp_coop_csv(run: "LobsterSelect") -> pd.DataFrame:
+def build_cohp_coop_csv(run: "SelectLobster") -> pd.DataFrame:
     """Wide-format table with every COHP analysis set as columns.
 
     One shared ``energy`` column (all sets are read against the same
@@ -3195,7 +3993,7 @@ def build_cohp_coop_csv(run: "LobsterSelect") -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-def build_pdos_csv(run: "LobsterSelect") -> pd.DataFrame:
+def build_pdos_csv(run: "SelectLobster") -> pd.DataFrame:
     """Wide-format table with every pDOS set (including ``"total"``) as columns.
 
     One shared ``energy`` column, then ``dos_alpha_<k>`` (plus
@@ -3212,7 +4010,7 @@ def build_pdos_csv(run: "LobsterSelect") -> pd.DataFrame:
 
 
 def write_pdos_cohp_plot_script(
-    run: "LobsterSelect",
+    run: "SelectLobster",
     script_path: str | Path,
     data_dir: str | Path,
     pdos_keys: list[int] | None = None,
@@ -3234,7 +4032,7 @@ def write_pdos_cohp_plot_script(
 
     Parameters
     ----------
-    run : LobsterSelect
+    run : SelectLobster
         A completed run (``run.run()`` already called).
     script_path : str or Path
         Where to write the ``.py`` script.
@@ -3271,7 +4069,7 @@ def write_pdos_cohp_plot_script(
         if wants_band_center or wants_band_width:
             # Both need the same band-center value: the width is a +/- span
             # drawn *around* it, even if the center line itself isn't shown.
-            bm = df.attrs["band_metrics"]["alpha" if run.cohp_header.n_spin == 1 else "average"]
+            bm = df.attrs["band_metrics"]["alpha" if run.cohp_header.n_spin == 1 else "sum"]
             # float(...): bm's values are numpy scalars, whose repr() (recent
             # numpy) is "np.float64(...)", not a plain literal -- that would
             # break the generated script, which doesn't import numpy.
@@ -3318,7 +4116,7 @@ def write_pdos_cohp_plot_script(
         if run.compute_coop else ""
     )
 
-    script = f'''"""Publication-style pDOS/COHP figure, generated by lobster_select.py.
+    script = f'''"""Publication-style pDOS/COHP figure, generated by select_lobster.py.
 
 This is a standalone script: it only needs pandas and matplotlib, and
 reads its data from the two wide CSVs written next to it ("pdos.csv",
@@ -4271,6 +5069,24 @@ def read_reactions(path: str | Path) -> Reactions:
     return Reactions(species=species, reactions=reactions, base=path.parent)
 
 
+def _cohp_line(kind: str, total_ev: float, per_pair_ev: float) -> str:
+    """Report line of an integrated COHP, in eV and in kcal.mol-1 (total and per pair)."""
+    return (f"Integrated COHP ({kind}): {total_ev:8.2f} eV = {ev_to_kcal_per_mol(total_ev):9.1f} kcal.mol-1"
+            f"   per pair: {per_pair_ev:6.2f} eV = {ev_to_kcal_per_mol(per_pair_ev):7.1f} kcal.mol-1")
+
+
+def _cobi_line(total: float, per_pair: float, icohp_ev: float, n_pairs: int) -> str:
+    """Report line of the integrated COBI of an analysis, the bond order of its pairs.
+
+    The ratio of -ICOHP to ICOBI is the energy per unit of bond order; it
+    is left out when there is no pair or no bond order.
+    """
+    line = f"Integrated COBI (read): {total:8.2f} bond order   per pair: {per_pair:6.2f}"
+    if n_pairs and abs(total) > 1e-9:
+        line += f"   -ICOHP/ICOBI: {icohp_ev / total:5.2f} eV"
+    return line
+
+
 def ev_to_kcal_per_mol(energy_ev: float) -> float:
     """Convert an energy from eV to kcal.mol-1 (thermochemical calorie).
 
@@ -4349,7 +5165,7 @@ def _safe_name(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text.strip()).strip("_") or "x"
 
 
-def _diff_atom_table(run: "LobsterSelect", plotc: list[int]) -> pd.DataFrame:
+def _diff_atom_table(run: "SelectLobster", plotc: list[int]) -> pd.DataFrame:
     """Per-atom values compared by --diff, indexed by atom number from 1.
 
     Columns: ``symbol``, Mulliken and Loewdin charges of CHARGE.lobster,
@@ -4374,7 +5190,7 @@ def _diff_atom_table(run: "LobsterSelect", plotc: list[int]) -> pd.DataFrame:
     return table
 
 
-def _diff_pairs(run: "LobsterSelect", spec_index: int, to_ref: dict[int, int] | None) -> dict:
+def _diff_pairs(run: "SelectLobster", spec_index: int, to_ref: dict[int, int] | None) -> dict:
     """Selected pairs of one cohpGenerator line, keyed by reference atoms.
 
     The value is -ICOHP summed over spins, so bonding is positive. A key
@@ -4405,7 +5221,7 @@ def _diff_pairs(run: "LobsterSelect", spec_index: int, to_ref: dict[int, int] | 
 
 def _load_diff_run(directory: Path, control: Path, structure: Path,
                    core_surface: Path | None, label: str,
-                   is_reference: bool = False) -> "LobsterSelect":
+                   is_reference: bool = False) -> "SelectLobster":
     """Run the standard pipeline on one directory, keeping only the notes.
 
     For a reference, the atoms of the control file that it does not have
@@ -4415,9 +5231,9 @@ def _load_diff_run(directory: Path, control: Path, structure: Path,
 
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):
-        run = LobsterSelect(
+        run = SelectLobster(
             structure_file=structure, control_file=control, lobster_dir=directory,
-            core_surface_file=core_surface,
+            core_surface_file=core_surface, auto_run=False,
         )
         run.clip_to_structure = is_reference
         run.run()
@@ -4444,7 +5260,7 @@ class _RefContext:
     """What --diff computes once per reference: its run and the fragments."""
 
     label: str
-    run: "LobsterSelect"
+    run: "SelectLobster"
     fragments: list
     frag_atoms: dict
     plotc: list
@@ -4859,10 +5675,31 @@ def _build_arg_parser():
              "without this flag.",
     )
     parser.add_argument(
+        "--ef-no-mid-gap", action="store_true",
+        help="Integrate the pDOS up to the Fermi level of VASP. By default, for "
+             "a non-metallic system (molecule, insulator; HOMO-LUMO gap of at "
+             "least 0.5 eV read from OUTCAR) the integration limit is moved to "
+             "the middle of the gap, because VASP places the Fermi level "
+             "anywhere in it and a broadened HOMO peak can be cut.",
+    )
+    parser.add_argument(
         "--dband-scan", action="store_true",
         help="Scan the band center of every pDOS set versus the upper "
              "integration limit (E_F + 0 to 5 eV), per spin, and report from "
              "which limit it is converged.",
+    )
+    parser.add_argument(
+        "--print-wo-smearing", action="store_true",
+        help="Also show the results computed without the Gaussian smearing "
+             "window (Atomic Descriptors, Fragment Analysis, Magnetic Moment "
+             "and the integrated pDOS).",
+    )
+    parser.add_argument(
+        "--atom-table", action="store_true",
+        help="Print the per-atom descriptor table (charges, magnetic moment, "
+             "valence, oxidation score, -ICOHP statistics, d-band center of the "
+             "transition metals). The table is always written to "
+             "atom_descriptors.csv.",
     )
     parser.add_argument(
         "--convergence", action="store_true",
@@ -4921,7 +5758,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # Resolution against --lobster-dir (including transparent .zip extraction)
-    # happens inside LobsterSelect.__init__; these are only used below for
+    # happens inside SelectLobster.__init__; these are only used below for
     # display (their basename is the same before or after resolution).
     control_file = args.control
     structure_file = args.structure
@@ -4937,20 +5774,21 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(text)
 
     try:
-        run = LobsterSelect(
+        run = SelectLobster(
             structure_file=args.structure,
             control_file=args.control,
             lobster_dir=args.lobster_dir,
             core_surface_file=args.core_surface,
             compute_coop=args.coop,
+            ef_mid_gap=not args.ef_no_mid_gap, auto_run=False,
         )
 
-        for line in _banner("Lobster_select (selectlobster)", char="="):
+        for line in _banner("selectlobster (select_lobster.py)", char="="):
             emit(line)
         _, run.timings["read_inputs"] = run._timed_step(
             "Read CONTCAR/OUTCAR/selectLOBSTER.in", run.read_inputs
         )
-        emit("-" * 78)
+        emit("-" * REPORT_WIDTH)
         emit(f"Structure: {run.structure.n_atoms} atoms ({control_file.name}, {structure_file.name})")
 
         _, run.timings["read_cohp_coop"] = run._timed_step("Read COHP/COOP", run.read_cohp_coop)
@@ -4960,6 +5798,25 @@ def main(argv: list[str] | None = None) -> int:
         if run.outcar_electron_count is not None:
             n_elec, magnetization = run.outcar_electron_count
             emit(f"VASP: number of electron {n_elec:14.7f}  magnetization {magnetization:14.7f}")
+        if run.mid_gap is not None:
+            g = run.mid_gap
+            emit(f"{color.RED}Non-metallic system (HOMO {g['homo']:.2f} eV, LUMO {g['lumo']:.2f} eV, "
+                 f"gap {g['gap']:.2f} eV): the pDOS is integrated up to the middle of the gap,{color.OFF}")
+            emit(f"{color.RED}{g['shift']:+.2f} eV from the Fermi level of VASP ({g['e_fermi']:.2f} eV), "
+                 f"and not up to the Fermi level itself. Use --ef-no-mid-gap to keep VASP's value.{color.OFF}")
+        sigma_lobster = read_lobster_smearing(run.lobster_dir)
+        sigma_in = run.control.gaussian_width
+        if not run.gaussian_from_input:
+            emit(f"Gaussian smearing width: {sigma_in:g} eV, read from LOBSTER "
+                 f"(no GAUSSIAN directive in {control_file.name}).")
+        elif sigma_lobster is not None and abs(sigma_lobster - sigma_in) > 1e-9:
+            emit(f"{color.RED}Warning: GAUSSIAN ({sigma_in:g} eV) in {control_file.name} differs from "
+                 f"the Gaussian smearing used by LOBSTER ({sigma_lobster:g} eV).{color.OFF}")
+        settings = lobster_settings_lines(run.lobster_dir)
+        if settings:
+            emit()
+            for line in settings:
+                emit(line)
 
         emit()
         run.cohp_coop_profiles, run.timings["compute_cohp_coop"] = run._timed_step(
@@ -4985,11 +5842,14 @@ def main(argv: list[str] | None = None) -> int:
             elif spec.boundto is not None:
                 emit(f"  Selection of {spec.type2.upper()} atoms bound to {spec.boundto} atoms, "
                      f"with mu_n = {spec.boundto_n} (criterion: R <= {spec.boundto_r:6.2f})")
-            emit(f"Integrated COHP (calc): {integ['cohp_calc']:8.2f}({integ['cohp_calc_per_interaction']:8.2f}/pair)")
-            emit(f"Integrated COHP (read): {integ['cohp_read']:8.2f}({integ['cohp_read_per_interaction']:8.2f}/pair)")
+            emit(_cohp_line("calc", integ['cohp_calc'], integ['cohp_calc_per_interaction']))
+            emit(_cohp_line("read", integ['cohp_read'], integ['cohp_read_per_interaction']))
+            if "cobi_read" in integ:
+                emit(_cobi_line(integ['cobi_read'], integ['cobi_read_per_interaction'],
+                                integ['cohp_read'], n_pairs))
             if run.compute_coop:
-                emit(f"Integrated COOP (calc): {integ['coop_calc']:8.2f}({integ['coop_calc_per_interaction']:8.2f}/pair)")
-                emit(f"Integrated COOP (read): {integ['coop_read']:8.2f}({integ['coop_read_per_interaction']:8.2f}/pair)")
+                emit(f"Integrated COOP (calc): {integ['coop_calc']:8.2f} e ({integ['coop_calc_per_interaction']:8.2f} e/pair)")
+                emit(f"Integrated COOP (read): {integ['coop_read']:8.2f} e ({integ['coop_read_per_interaction']:8.2f} e/pair)")
 
         emit()
         _, run.timings["read_dos"] = run._timed_step("Read DOS", run.read_dos)
@@ -5002,40 +5862,45 @@ def main(argv: list[str] | None = None) -> int:
         e_fermi = run.cohp_header.e_fermi
         polarized = run.cohp_header.n_spin == 2
         spins = ("alpha", "beta") if polarized else ("alpha",)
+        def emit_grey(text: str) -> None:
+            emit(f"{GREY}{text}{color.OFF}")
+
         for k, df in run.pdos_profiles.items():
             all_bm = df.attrs["band_metrics"]
             n_atoms_real = len(df.attrs.get("fragment_atoms") or []) or df.attrs["n_atoms"]
             emit(f"  {k}: {df.attrs['comment']}")
-            for spin in spins:
+            for spin in spins + (("sum",) if polarized else ()):
                 bm = all_bm[spin]
+                out = emit_grey if polarized and spin != "sum" else emit
                 bcf = bm["band_center_fermi_window"]
                 i_dos_ef = bm["integrated_dos_fermi"]
                 i_dos_efs = bm["integrated_dos_smearing"]
-                tag = f"{spin:<5} " if polarized else ""
+                tag = f"{'a+b' if spin == 'sum' else spin:<5} " if polarized else ""
                 pad = " " * len(tag)
-                emit(f"     {tag}BandC_F = {bcf:7.2f} eV   BandC_F0 = {bcf - e_fermi:7.2f} eV   "
+                out(f"     {tag}BandC_F = {bcf:7.2f} eV   BandC_F0 = {bcf - e_fermi:7.2f} eV   "
                      f"BandW_F0 = {bm['bandwidth_fermi_window']:7.2f} eV^2")
-                emit(f"     {pad}Int.(>EF         ) = {i_dos_ef:6.2f}  "
-                     f"({i_dos_ef / n_atoms_real:6.2f} /atom [{n_atoms_real:3d} at])")
-                emit(f"     {pad}Int.(>EF+smearing) = {i_dos_efs:6.2f}  "
+                if args.print_wo_smearing:
+                    out(f"     {pad}Int.(>EF         ) = {i_dos_ef:6.2f}  "
+                         f"({i_dos_ef / n_atoms_real:6.2f} /atom [{n_atoms_real:3d} at])")
+                out(f"     {pad}Int.(>EF+smearing) = {i_dos_efs:6.2f}  "
                      f"({i_dos_efs / n_atoms_real:6.2f} /atom [{n_atoms_real:3d} at])")
-                if isinstance(k, int):
+                if isinstance(k, int) and spin != "sum":
                     custom = run.custom_band_window(k, spin=spin)
                     if custom is not None:
-                        emit(f"     {pad}Custom window [{custom['e_min']:7.2f} eV, {custom['e_max']:7.2f} eV]: "
+                        out(f"     {pad}Custom window [{custom['e_min']:7.2f} eV, {custom['e_max']:7.2f} eV]: "
                              f"BandC = {custom['band_center']:7.2f} eV   BandW = {custom['bandwidth']:7.2f} eV^2   "
                              f"Int. = {custom['integrated_dos']:6.2f}")
                         if "target" in custom:
                             reached_note = "" if custom["reached"] else "  (not reached -- window may be too narrow)"
-                            emit(f"     {pad}  SEARCH4 target: {custom['target'] / n_atoms_real:6.2f} /atom{reached_note}")
+                            out(f"     {pad}  SEARCH4 target: {custom['target'] / n_atoms_real:6.2f} /atom{reached_note}")
             if polarized:
-                split_f = all_bm["beta"]["band_center_fermi_window"] - all_bm["alpha"]["band_center_fermi_window"]
-                line = f"     beta - alpha: BandC_F = {split_f:+7.2f} eV"
+                split_f = all_bm["alpha"]["band_center_fermi_window"] - all_bm["beta"]["band_center_fermi_window"]
+                line = f"     alpha - beta: BandC_F = BandC_F0 = {split_f:+7.2f} eV"
                 if isinstance(k, int):
                     ca = run.custom_band_window(k, spin="alpha")
                     cb = run.custom_band_window(k, spin="beta")
                     if ca is not None and cb is not None:
-                        line += f"   Custom BandC = {cb['band_center'] - ca['band_center']:+7.2f} eV"
+                        line += f"   Custom BandC = {ca['band_center'] - cb['band_center']:+7.2f} eV"
                 emit(line)
 
         run.charges = run.compute_charges_magnetic_moments()
@@ -5046,17 +5911,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     emit()
-    emit(format_atomic_population_table(run.charges))
+    atoms_table = atom_descriptor_table(run)
+    emit(format_atomic_population_table(
+        run.charges, atoms_table, show_wo_smearing=args.print_wo_smearing))
+    for line in bond_order_coverage_lines(atoms_table):
+        emit(line)
+    for line in oxidation_score_sum_lines(run, atoms_table):
+        emit(line)
+    for line in charge_anomaly_lines(run):
+        emit(line)
     emit()
     emit()
     emit(format_electron_summary(run))
-    magmom_table = format_magnetic_moment_table(run.charges)
+    vasp_mag = run.outcar_electron_count[1] if run.outcar_electron_count is not None else None
+    magmom_table = format_magnetic_moment_table(
+        run.charges, show_wo_smearing=args.print_wo_smearing, vasp_magnetization=vasp_mag)
     if magmom_table is not None:
         emit()
         emit(magmom_table)
     if run.fragment_charges is not None:
         emit()
-        emit(format_fragment_table(run.fragment_charges))
+        emit(format_fragment_table(run.fragment_charges, show_wo_smearing=args.print_wo_smearing))
 
     emit()
     for line in jmol_coupling_lines(run):
@@ -5077,6 +5952,12 @@ def main(argv: list[str] | None = None) -> int:
     run.charges.to_csv(out_dir / "charges.dat", index=False, sep=" ")
     if run.fragment_charges is not None:
         run.fragment_charges.to_csv(out_dir / "fragment_charges.dat", index=False, sep=" ")
+    atoms_table.to_csv(out_dir / "atom_descriptors.csv", float_format="%.6f")
+    if args.atom_table:
+        emit()
+        for line in _banner("Per-atom descriptors"):
+            emit(line)
+        emit(format_atom_table(atoms_table))
     emit()
     emit(f"Output files written to {out_dir}")
 

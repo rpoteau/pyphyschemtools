@@ -12,6 +12,55 @@
 
 # Changelog pyphyschemtools
 
+## [0.14.0] - 2026-12-20 "LOBSTER. select_lobster_gui: report window, Figure, MO and Jmol tabs"
+
+### Added
+- New module `pyphyschemtools.select_lobster_gui`. By default, `selectlobster` now opens its report in a native window (pywebview, run by a child process so that a Qt or GTK crash only sends the page to the web browser). Tabs: Summary, Atoms, Bonds, pDOS, Figure, MO (when the orbitals are analysed), Jmol, Text report and Help. `--t` prints the terminal report as before, `--browser` opens the page in the web browser, and without a screen (SSH, cluster node) the report is printed. The page is also written as `selectlobster_report.html`.
+- **Help tab**: the documentation `SelectLobster.md` is embedded, searchable, and displayed with its formulas. A built-in LaTeX converter (`latex_to_html`) renders the fractions, sub and superscripts, Greek letters, roots, sums and delimiters without any network access or external library. A button opens the online documentation.
+- **Figure tab**: pDOS, COHP and COBI figure with the energy limits (E min, E max), the plotting script shown and editable, and the buttons Update figure, Save .py and .svg and Reset. A colour panel gives each pDOS and each COHP/COBI profile a colour picker and a slider for the opacity of its fill. The Fermi level is drawn with a 2 pt line (`FERMI_LW` in the script), and the legend names the dashed band-center lines and the shaded bandwidths of each set (its `LEGEND` text, otherwise `pdos #k`). New function `plot_pdos_cohp_figure` and script `plot_pdos_cohp.py` written with `-p`.
+- **Jmol tab**: one card per script (Mulliken and Loewdin charges, band centers of each set with `PLOTC`), with Copy script and Load in Jmol. Jmol is found automatically, can be located by hand (the choice is kept) or given by `SELECTLOBSTER_JMOL`. It is started in the LOBSTER folder with the structure as argument and the script given with `-j` and relative file names, so that a launcher that already imposes its own startup script (`-s`) still works; the answer of Jmol is shown in the status line. The scripts `jmol_<key>.spt` are written in the LOBSTER folder; band-center titles give the set, its legend and its number of atoms. The labels of the scripts are yellow with a size 24 font, as in the Fortran tool.
+- **Molecular orbitals**: the analysis is now on by default when `basisFunctions.lobster`, the coefficient matrices (`--mo-file`, default `coefficientMatricesLSO1.lobster`) and `EIGENVAL` or `vasprun.xml` are in the folder. New option `--no-mo` to skip it. If the analysis was only switched on by the presence of the files and fails, it is skipped with a note. The MO tab, to the right of Figure, has a k-point selector, a filter, a threshold slider for the AO components and, on each row, a Jmol button that shows the orbital (`mo N;` then `mo fill nomesh translucent 0.4`). The scripts `jmol_mo_k001.spt` (one per k-point, only loading `MOs_K-001.mlf`) are in the Jmol tab. New functions `mo_inputs_available` and `jmol_mo_script_items`.
+- Application icon and window title (`selectlobster: <folder>`).
+- A copy of the documentation, `pyphyschemtools/SelectLobster.md`, is shipped inside the package, so that the Help tab also works after a `pip install`.
+
+### Changed
+- The Fortran tool is now called `selectLOBSTER_legacy` (binary in `quantumChem_corner/bin` and console entry point), so that `selectlobster` is the Python tool only and the two commands no longer differ only by case. The wrapper `select_lobster()` of `quantumChem_corner/wrappers.py` runs the legacy binary.
+- `MANIFEST.in` excludes `*.bak` files and `.ipynb_checkpoints` folders from the distribution.
+- `pywebview` is now a dependency (with the Qt backend on Linux), for the report window of `selectlobster`.
+
+### Documentation
+- `SelectLobster.md`: new sections on the window, the Figure, MO and Jmol tabs, the molecular orbitals by default and `--no-mo`. References completed: DOI of references 5 and 9, and new reference 10 (a to d), applications to ruthenium and supported nanoparticles.
+
+## [0.13.2] - 2026-12-18 "LOBSTER. selectlobster, the Python port of selectLOBSTER" (unreleased)
+
+### Added
+- **New module `pyphyschemtools.select_lobster`: `selectlobster`, the Python port of the Fortran tool `selectLOBSTER`.** Class `SelectLobster`, console command `selectlobster` (entry point `pyphyschemtools.select_lobster:main`). It reads the output of LOBSTER with the same control file `selectLOBSTER.in` and works from a terminal and in a Jupyter notebook. Documentation: `SelectLobster.md`.
+    - `SelectLobster(..., auto_run=True)`: the analysis starts when the object is created. `auto_run=False` allows changing a setting such as `compute_coop` before calling `run()`.
+    - Per-atom descriptor table, `atom_descriptors.csv`, written by every run and printed with `--atom-table`. Columns: element, role (core or surface), Mulliken and Loewdin charges, magnetic moment, valence, oxidation score, statistics of the -ICOHP of the contacts, and, for transition metals only, the d-band center relative to the Fermi level and the number of d electrons. Functions `atom_descriptor_table`, `read_valences`, `read_oxidation_scores`, `read_icohplist_pairs` and the constant `TRANSITION_METALS`.
+    - Integration of the pDOS up to the middle of the HOMO-LUMO gap for non-metallic systems, by default. The gap is read from the last step of the OUTCAR; it is applied when no occupation is fractional and the gap is at least 0.5 eV. A red message gives the HOMO, the LUMO, the gap and the shift. `--ef-no-mid-gap` restores the Fermi level of VASP. The COHP integration and the energy references keep the Fermi level of VASP. Function `read_outcar_gap` and method `SelectLobster.apply_mid_gap`.
+    - Startup block `LOBSTER settings` (version, basis set, energy window, smearing, decimals, bonds, other keywords, spilling, wall time), read from `lobsterin` and `lobsterout`. Function `lobster_settings_lines`.
+    - `--diff` compares systems with a reference. It accepts a second reference for the same system, for example the isolated acid with `atommap_Acid.dat`; fragment and plotC atom sets are resolved in the numbering of the system and carried to each reference through the atom map. A smaller reference such as the bare cluster is supported: the pDOS sets of the atoms that it lacks are skipped.
+    - Adsorption energies in `--diff` in eV and kcal.mol-1, with `ev_to_kcal_per_mol` based on `scipy.constants`.
+    - Integrated COHP lines give the total and the value per pair in eV and in kcal.mol-1. Integrated COOP lines are in electrons.
+    - Atomic population table (Mulliken), 91 columns wide, with the element symbol and the atom index on each row. Electron summary with the titles `EF + midgap only` and `EF + midgap + smearing` when the shift is applied, and the number of electrons followed by `(%spilling: x.x)`, computed as (N - N_VASP) / N_VASP x 100. The absolute charge spilling of LOBSTER is recalled below. The fragment analysis writes `Ne` for the number of electrons.
+    - Compatibility with LOBSTER 6.0.0: `ICOHPLIST.lobster`, which writes both spins as columns of one block, is read, as well as the older layout.
+    - Selections of pairs of the same element (for example Ru core with Ru surface) test both orientations of each pair.
+    - The number of electrons of an OUTCAR from a spin-unpolarized run is read (the line `number of electron ... magnetization` has no value after `magnetization` in that case).
+    - The populations of a molecule keep the tail of the HOMO peak when VASP places the Fermi level just above the HOMO.
+
+## [0.13.1] - 2026-12-17 "TB. plot_kmesh and Monkhorst-Pack mesh fixes" (unreleased)
+
+### Fixed
+- **`MK` in `TB.py`**: two bugs affecting any 2D model with non-orthogonal reciprocal lattice vectors (e.g. graphene's hexagonal lattice; 1D models and 2D models with orthogonal b1/b2, such as the square lattice, were unaffected):
+    - the fractional coordinates kb1/kb2 were being combined elementwise rather than as a full N1×N2 outer product, so the resulting mesh silently sampled only a diagonal subset of the intended grid rather than every (kb1, kb2) pair;
+    - the fractional-coordinate formula itself used a denominator of N_i instead of 2N_i, doubling the sampled range (two Brillouin zones instead of one) — invisible on the DOS/Fermi-level calculations (which integrate over the periodic bands and give the same result either way) but wrong for any direct visualization of the mesh.
+  `MK` now returns the Cartesian coordinates of every k-point directly, flattened (length `nmesh_k[0]*nmesh_k[1]` for a 2D model), instead of two separate per-axis arrays meant to be combined by the caller in a nested loop. `_sorted_bands_on_mesh` and `plot_kdosMP` updated accordingly (single loop over `zip(kx, ky)` instead of a nested loop).
+
+### Added
+- **`TB.py`: `plot_kmesh(lattice, nmesh_k=(12, 12), decorate=True, saveFig_path=".", FigName=None)`**: overlays the sampled Monkhorst-Pack k-points on the Brillouin zone (`lattice.plot_brillouin_zone`), each point folded into the first zone (Wigner-Seitz cell) rather than left in the parallelogram primitive cell of $\mathbf{b}_1,\mathbf{b}_2$ — the two cells have the same area but not the same shape, so an unfolded mesh would spill out of two opposite corners of the (hexagonal, for graphene) zone and leave the other two under-populated.
+    - New internal helpers `_fold_to_first_bz(kx, ky, reciprocal_vectors)` (nearest-image folding, by minimal distance to Γ among a handful of reciprocal-lattice translations) and `_fold_to_first_bz_symmetric(kx, ky, reciprocal_vectors, nmesh_k)` (folds a $(i,j)$/$(N_1{-}1{-}i, N_2{-}1{-}j)$ index pair together, so the two points are always folded as *exact* opposites of each other — avoiding a floating-point tie-break that could otherwise send two mathematically-opposite points to two different, non-opposite periodic images, for a point sitting almost exactly on the zone boundary). Works for any combination of even/odd `nmesh_k`; the only self-paired grid point (necessarily Γ itself) occurs when both `nmesh_k[0]` and `nmesh_k[1]` are odd.
+    - By construction ($\kappa_i = (2n_i-N_i-1)/(2N_i)$), no Monkhorst-Pack mesh ever samples a point exactly on the zone boundary ($\kappa=\pm\tfrac12$), so the mesh never touches a Brillouin-zone vertex — expected behavior, not a bug.
+
 ## [0.13.0] - 2026-12-16 "TB.py: tight-binding teaching module"
 
 ### Added

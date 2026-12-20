@@ -28,11 +28,14 @@ global-exclude *.py[cod]
 global-exclude __pycache__/*
 global-exclude .DS_Store
 global-exclude *dev.py
+global-exclude *.bak.
+global-exclude *-checkpoint.py
 
 # Do not include additional graphic material, for developpers (but available on github)
 # Do not include the pyInstaller-related stuff
 prune pyphyschemtools/build
 prune pyphyschemtools/dist
 prune pyphyschemtools/archives
+prune pyphyschemtools/.ipynb_checkpoints
 prune Biblio
 prune Examples-dev

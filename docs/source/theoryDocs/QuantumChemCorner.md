@@ -137,14 +137,14 @@ Reads LOBSTER files and helps selecting relevant data to create COHP and pDOS di
 
 LOBSTER does crystal orbital Hamilton population (COHP) analysis. A COHP diagram indicates bonding and antibonding contributions to the band-structure energy, and it is usually plotted alongside the DOS. Regarding VASP, the added-value is the projection of the PW wavefunction into a local slater-type orbital basis set.
 
-`selectlobster` is the Python successor of the Fortran tool `selectLOBSTER`. It is now a module of the library, `pyphyschemtools.lobster_select`, that works in a Jupyter notebook and also as a command line tool. It reads the same `selectLOBSTER.in` control file as the Fortran version, writes interactive (Plotly) and publication-ready (matplotlib, SVG) figures instead of xmgrace files, and adds the d-band convergence scan, numerical convergence diagnostics and the molecular orbital export.
+`selectlobster` is the Python successor of the Fortran tool `selectLOBSTER`. It is now a module of the library, `pyphyschemtools.select_lobster`, that works in a Jupyter notebook and also as a command line tool. It reads the same `selectLOBSTER.in` control file as the Fortran version, writes interactive (Plotly) and publication-ready (matplotlib, SVG) figures instead of xmgrace files, and adds the d-band convergence scan, numerical convergence diagnostics and the molecular orbital export.
 
 * **Command:** <span style="color:darkcyan; font-family:monospace; font-weight:bold;">selectlobster [-d lobster_dir] [-c selectLOBSTER.in] [-l] [-p] [options]</span>
-* **In a notebook:** <span style="color:darkcyan; font-family:monospace; font-weight:bold;">from pyphyschemtools.lobster_select import main; main(["-d", "lobster_dir"])</span>
+* **In a notebook:** <span style="color:darkcyan; font-family:monospace; font-weight:bold;">from pyphyschemtools.select_lobster import main; main(["-d", "lobster_dir"])</span>
 * **Requires:**
     * files provided by LOBSTER: `ICOHPLIST.lobster`, `COHPCAR.lobster`, `DOSCAR.lobster`, `CHARGE.lobster` (`ICOOPLIST.lobster` and `COOPCAR.lobster` with the `--coop` option), and the structure file (`CONTCAR` or `CONTCAR.xyz`)
     * a `CoreSurfaceAtoms.dat` file is needed if the keywords core or surface are used in the `selectLOBSTER.in` input file
-* **Full documentation:** see [SelectLOBSTER](SelectLOBSTER.md)
+* **Full documentation:** see [SelectLobster](SelectLobster.md)
 
 > [!NOTE]
 > **Legacy Fortran version.** The Fortran binary `selectLOBSTER` (current version: 20250121) is still distributed with the package for backward compatibility, and it is run with <span style="color:darkcyan; font-family:monospace; font-weight:bold;">selectLOBSTER -F input_file</span>. It writes the COHP, COOP and DOS diagrams under the xmgrace format and needs `COBTCAR.xyz` in addition to the files above. It is no longer developed. New features, such as the d-band scan, the per-spin report and the molecular orbitals, are only available in the Python version.

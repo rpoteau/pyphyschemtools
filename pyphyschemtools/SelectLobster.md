@@ -1,6 +1,6 @@
-# LOBSTER post-processing: selectLOBSTER
+# LOBSTER post-processing: selectlobster
 
-**`lobster_select.py` module and `selectlobster` command**
+**`select_lobster.py` module and `selectlobster` command**
 
 `selectlobster` reads the output of [LOBSTER](https://schmeling.ac.rwth-aachen.de/cohp/) and turns it into the numbers and figures one actually needs: integrated COHP of chosen bonds, projected densities of states (pDOS) of chosen atoms and orbitals, band centers and widths, atomic charges, magnetic moments, and molecular orbitals that Jmol can display. It is the Python successor of the Fortran tool `selectLOBSTER`, with the same control file, and works both in a Jupyter notebook and from a terminal.
 
@@ -30,7 +30,7 @@ selectlobster
 In a Jupyter notebook the same analysis is two lines, see [section 7](#python-api):
 
 ```python
-from pyphyschemtools.lobster_select import main
+from pyphyschemtools.select_lobster import main
 main(["-d", "my_lobster_folder"])
 ```
 
@@ -62,7 +62,7 @@ selectlobster -l -p
 
 ### 1.1 What LOBSTER provides
 
-A plane-wave calculation, here with VASP, gives delocalized wavefunctions. LOBSTER projects them onto a local basis of Slater-type orbitals, which restores chemical language: atom and orbital resolved densities of states, crystal orbital Hamilton populations (COHP), Mulliken and Löwdin charges. The method and its successive versions are described in references [2] to [6].
+A plane-wave calculation, here with VASP, gives delocalized wavefunctions. LOBSTER projects them onto a local basis of Slater-type orbitals, which restores chemical language: atom and orbital resolved densities of states, crystal orbital Hamilton populations (COHP), Mulliken and Löwdin charges. The method and its successive versions are described in references [2] to [6]. Applications to ruthenium and supported nanoparticles, from the group of the author of the tool, are given in reference [10(a-d)].
 
 The projected COHP of an orbital pair $\mu\nu$ weights the density of states by the Hamiltonian matrix element,
 
@@ -70,7 +70,31 @@ $$\mathrm{pCOHP}_{\mu\nu}(E) = H_{\mu\nu} \sum_{j,\mathbf{k}} w_{\mathbf{k}}\, \
 
 where $c_{\mu,j\mathbf{k}}$ are the LCAO coefficients and $w_{\mathbf{k}}$ the k-point weights. LOBSTER writes the COHP so that negative values indicate bonding and positive values antibonding contributions, and the energy axis is shifted so that the Fermi level lies at 0 eV. The energy integral up to the Fermi level, ICOHP, is a measure of bond strength. The original COHP idea is due to Dronskowski and Blöchl [1].
 
-### 1.2 What selectlobster adds
+### 1.2 How LOBSTER projects the plane waves
+
+Everything that `selectlobster` reads starts with one step of LOBSTER: the projection of the Kohn-Sham states onto atomic orbitals. The method is described in references [3] and [4]; this section gives its principle.
+
+**1. The states of the plane-wave code.** For each spin, k-point $\mathbf{k}$ and band $j$, VASP gives a PAW wavefunction $|\psi_{j\mathbf{k}}\rangle$ and its eigenvalue $\varepsilon_{j}(\mathbf{k})$. These states are Bloch functions spread over the whole cell, with no notion of atom or bond.
+
+**2. A local basis.** LOBSTER builds, on each atom, a small set of Slater-type orbitals $\varphi_{\mu}$, for instance 5s and 4d for ruthenium, and from them the Bloch sums $|\varphi_{\mu}(\mathbf{k})\rangle = \sum_{\mathbf{T}} e^{i\mathbf{k}\cdot\mathbf{T}}\,|\varphi_{\mu}(\mathbf{T})\rangle$ over the translations $\mathbf{T}$ of the lattice. The basis is minimal: it is chosen with `basisFunctions` or recommended by LOBSTER from the valence configuration of the PAW dataset. The radial parts are not generic Slater functions. The sets offered by the `basisSet` keyword are `bunge`, `koga` and `pbeVaspFit2015`, the last one being the set of Koga et al. completed by functions that S. Maintz fitted to atomic VASP wavefunctions obtained with the PBE functional, so that the minimal basis reproduces the plane-wave states of the code as closely as possible [4]. A basis of your own can be given with `customSTOforAtom`. The Slater functions of different atoms overlap, so the basis is not orthogonal, with the overlap matrix $S_{\mu\nu}(\mathbf{k})$.
+
+**3. The projection.** The coefficients are the overlaps of the local basis with the PAW states, evaluated with the PAW partial waves and projectors, so that the all-electron wavefunction is the one that is projected:
+
+$$c_{\mu,j\mathbf{k}} = \langle \varphi_{\mu}(\mathbf{k}) | \psi_{j\mathbf{k}} \rangle$$
+
+Each band becomes a linear combination of atomic orbitals, hence the name LCAO coefficients.
+
+**4. The charge spilling.** A minimal basis cannot describe the whole of a plane-wave state. The part of the norm of $\psi_{j\mathbf{k}}$ that the basis does not capture is the spilling, and LOBSTER prints its average over the occupied bands as the absolute charge spilling. It is the first quality indicator of the projection: below 1 % the results are safe, and a large value calls for a better basis.
+
+**5. Orthonormalization.** The projected bands are first re-orthonormalized, and the basis is then orthonormalized with the symmetric scheme of Löwdin, $\tilde{c} = S^{1/2}\,c$. This gives the three coefficient files `coefficientMatrices.lobster` for the raw projection, `coefficientMatricesLSO1.lobster` after the first step and `coefficientMatricesLSO2.lobster` after the second one. The Mulliken populations and the COOP use the non-orthogonal basis. The Löwdin populations, the COHP and the COBI use the orthonormal one, in which the weight of an orbital in a band is simply $|c|^{2}$.
+
+**6. The Hamiltonian.** The Hamiltonian in the local basis is rebuilt from the projected bands, $H_{\mu\nu}(\mathbf{k}) = \sum_{j} c^{*}_{\mu,j\mathbf{k}}\,\varepsilon_{j}(\mathbf{k})\,c_{\nu,j\mathbf{k}}$. The equation system can be solved only if there are at least as many bands as basis functions, which is why `NBANDS` must be set in the VASP run.
+
+**7. The analyses.** From the coefficients, the eigenvalues and $H$, LOBSTER writes the projected density of states, the COOP, the COHP, the COBI, the charges and populations, the valences and the oxidation scores. They are the files read by `selectlobster`.
+
+What this requires from the VASP run: a static calculation that writes the `WAVECAR`, PAW datasets and not ultrasoft ones, the full k-mesh or the one reduced by time reversal only, and enough bands. What it implies for the results: they are those of a chosen basis, which the user has to check through the spilling and the plausibility of the charges.
+
+### 1.3 What selectlobster adds
 
 LOBSTER writes one profile per atom pair and per atom. Real systems, such as a nanoparticle with a ligand shell, contain hundreds of them. `selectlobster` does the bookkeeping:
 
@@ -81,7 +105,7 @@ LOBSTER writes one profile per atom pair and per atom. Real systems, such as a n
 * it checks the **numerical convergence** of the energy grid;
 * it exports **molecular orbitals** in a format Jmol reads.
 
-### 1.3 Band center and bandwidth
+### 1.4 Band center and bandwidth
 
 For a pDOS $\rho(E)$ on an energy window $[E_1, E_2]$, the band center is the first moment and the bandwidth the second central moment,
 
@@ -120,7 +144,7 @@ The report uses three kinds of values:
 
 A native VASP structure file needs `pymatgen` or `ase`. The LOBSTER directory can also be given as a `.zip` archive, and the individual files may be gzip-compressed. `CoreSurfaceAtoms.dat` is picked up automatically when it sits in the LOBSTER directory.
 
-For the molecular orbitals, `lobsterin` must contain `writeBasisFunctions`, `printLCAORealSpaceWavefunction` and `writeMatricesToFile`, and VASP's `EIGENVAL` must be present. See [6.5](#recipe-mo).
+For the molecular orbitals, `lobsterin` must contain `writeBasisFunctions`, `printLCAORealSpaceWavefunction` and `writeMatricesToFile`, and VASP's `EIGENVAL` must be present. If it is missing, the eigenvalues and occupations are read from `vasprun.xml` instead. See [6.5](#recipe-mo).
 
 ---
 
@@ -136,9 +160,9 @@ The control file is the same as for the Fortran tool. One directive per line, ke
 | `pdos` | pDOS of selected atoms and orbitals |
 | `pdosadd` | sum of previously defined pDOS sets, to build a fragment |
 | `cohpGenerator` or `cohpBetween` | selection and integration of COHP interactions |
-| `GAUSSIAN width` | Gaussian width in eV, used for the smearing window above the Fermi level |
+| `GAUSSIAN width` | Gaussian width in eV, used for the smearing window above the Fermi level. Optional: if absent, the width used by LOBSTER is read from `lobsterout` or `lobsterin`, and the program stops with an error when neither is found |
 | `Zeff symbol value` | number of valence electrons of an element, used to compute charges |
-| `EMIN`, `EMAX` | energy range of the plots |
+| `EMIN value`, `EMAX value` | energy range of the plots, in eV on the absolute scale of the report, not relative to the Fermi level. For instance `EMIN -20` hides the semi-core states far below the d band. It sets the energy axis of all the panels of the figure, in the SVG, the HTML and `plot_pdos_cohp.py`, and changes none of the integrals |
 
 ### 3.2 `pdos`
 
@@ -218,7 +242,7 @@ cohpGenerator from 1.7 to 2.7 type Ru type O boundto C 1 1.5
 The neighbors are counted from the Euclidean distances in the structure file, not from the LOBSTER pair list. The periodic images are not considered, which is correct for an isolated nanoparticle and not for a solid. The report prints the selection next to the number of pairs, so an empty selection (0 pairs) is visible at once. It usually means that the cutoff or n is not appropriate, and the counts can be checked in a notebook:
 
 ```python
-from pyphyschemtools.lobster_select import AtomStructure
+from pyphyschemtools.select_lobster import AtomStructure
 
 st = AtomStructure.from_file("CONTCAR")
 n_ru = st.neighbor_counts("H", "Ru", 2.1)       # Ru neighbors of each H, within 2.1 A
@@ -234,8 +258,8 @@ hydrides = {i + 1: int(n) for i, n in enumerate(n_ru) if st.symbols[i] == "H"}
 
 ```text
 selectlobster [-d DIR] [-c CONTROL] [-s STRUCTURE] [--core-surface FILE]
-              [-l [LOG]] [-p] [--coop] [--dband-scan] [--convergence]
-              [--mo] [--pmo] [--tmo THRESHOLD] [--mo-file NAME]
+              [-l [LOG]] [--t] [--window] [--browser] [-p] [--coop] [--dband-scan] [--convergence]
+              [--mo] [--no-mo] [--pmo] [--tmo THRESHOLD] [--mo-file NAME]
               [--diff REACTIONS | REF SYSTEM [SYSTEM ...]] [--reactions FILE]
 ```
 
@@ -246,12 +270,45 @@ selectlobster [-d DIR] [-c CONTROL] [-s STRUCTURE] [--core-surface FILE]
 | `-s`, `--structure` | structure file, default `CONTCAR` |
 | `--core-surface` | core and surface file, default `CoreSurfaceAtoms.dat` when present |
 | `-l`, `--log` | also write the report in a log file |
+| `--t`, `--terminal` | print the report in the terminal, as in the previous versions. This is also what happens when no screen is available or `select_lobster_gui.py` is missing, see [4.1](#window) |
+| `--window` | open the window even from a Jupyter notebook, where the terminal report is the default |
+| `--browser` | open the pages in the web browser instead of a native window |
 | `-p`, `--plots` | write an interactive HTML plot, a combined SVG figure and the editable Python script that draws it |
 | `--coop` | read and integrate COOP too |
 | `--dband-scan` | band center of every pDOS set as a function of the upper limit, per spin, see [6.2](#recipe-dband) |
 | `--convergence` | numerical diagnostics of the energy grid, see [6.4](#recipe-convergence) |
-| `--mo`, `--pmo`, `--tmo`, `--mo-file` | molecular orbitals, see [6.5](#recipe-mo) |
+| `--atom-table` | prints the per-atom descriptor table, see 6.7 |
+| `--print-wo-smearing` | adds the results computed without the smearing window to the Atomic Descriptors, Fragment Analysis and Magnetic Moment tables and to the integrated pDOS |
+| `--ef-no-mid-gap` | integrates the pDOS up to the Fermi level of VASP, even for a molecule or an insulator, see 6.8 |
+| `--mo`, `--no-mo`, `--pmo`, `--tmo`, `--mo-file` | molecular orbitals, see [6.5](#recipe-mo). They are analysed by default when `basisFunctions.lobster`, the coefficient matrices and `EIGENVAL` (or `vasprun.xml`) are in the folder; `--no-mo` switches this off |
 | `--diff`, `--reactions` | compare systems with a reference, see [6.6](#recipe-diff) |
+
+<a id="window"></a>
+### 4.1 The report window
+
+By default the report opens in a window, as styled tables, and not in the terminal. The module `select_lobster_gui.py` builds it from the results of the run; nothing is recomputed, and the numbers are those of the terminal report.
+
+| Tab | Content |
+|---|---|
+| Summary | atoms, electrons, Fermi level, spin, gap and charge spilling, warnings, the LOBSTER settings, the electron count and the timings |
+| Atoms | populations, charges, magnetic moments (total and by s, p, d), valence, oxidation score, coordination, -ICOHP, ICOBI and far valence, with colors for the charges and bars for the bond orders; the fragments are in a second table under it |
+| Bonds | one row per analysis set (-ICOHP and ICOBI, total and per pair, -ICOHP / ICOBI), then the list of every pair with its distance, -ICOHP and ICOBI, with a filter box |
+| pDOS | band center, band width and electrons of each set, per spin. The band center is given twice: F, the energy of the center (the `bc<n>F.dat` files of the Jmol scripts), and F0, the same energy counted from the Fermi level (`bc<n>F-EF.dat`) |
+| Figure | the pDOS, COHP and COBI figure, with the energy limits, the code and the save button, see below |
+| MO | with the molecular orbitals: a k-point selector, the table of the orbitals and a Jmol button on each row, see below |
+| Jmol | one card per script (Mulliken charges, Loewdin charges, band centers of each set with `PLOTC`, and the Molden file of each k-point), each with its own Copy and Load in Jmol buttons, see below |
+| Text report | the terminal report |
+| Help | this documentation, with a table of contents and a keyword search |
+
+**Help tab and online documentation.** The Help tab shows this document (`SelectLobster.md`, installed with the package) in the style of the online documentation, with a table of contents and a search box: the words are looked for without regard to case or accents, the sections that contain all of them come first, and the matches are highlighted in the extracts. The code blocks have a Copy button. The button Online documentation, at the top right of the window, opens the page of the documentation on ReadTheDocs in the web browser. Formulas are rendered in the Help tab by a built-in converter (fractions, scripts, Greek letters, sums and integrals, `\mathrm`, `\mathbf`, `\left ... \right`), with no network access; a command it does not know is written with its name. The file is looked for next to the module, then in `docs/source/theoryDocs` of a source checkout; if it is not found, the tab only gives the link.
+
+**Figure tab.** The two fields set the energy limits (`EMIN` and `EMAX`, in eV, empty for the whole range); Update figure redraws the figure with them, and the horizontal scale of each panel is recomputed on the curves inside the window. Show code displays the plotting script (the one `--plots` writes, plain matplotlib on `pdos.csv` and `cohp_coop.csv`). It can be edited by hand: Update figure runs the code as it is, and the two fields follow the `E_MIN` and `E_MAX` lines. Under the toolbar, a colour panel lists each pDOS and each COHP/COBI profile with a colour picker (the native colour wheel of the system) and a slider for the opacity of its fill; each change rewrites the matching line of the code and redraws the figure, and COBI takes the colours of COHP. The Fermi level is a 2 pt line (`FERMI_LW` in the code), and the legend names the dashed band-centre lines and the shaded bandwidths of each set, with its `LEGEND` text, or `pdos #k` when there is none. Save .py and .svg writes `plot_pdos_cohp.py` and `plot_pdos_cohp.svg` in the LOBSTER directory; a previous `plot_pdos_cohp.py` with other content is kept as `plot_pdos_cohp.py.bak`. These buttons need the native window, because the code is run by Python; in a web browser the figure and the code are shown but cannot be updated.
+
+**Jmol tab.** Each script is also written as `jmol_<name>.spt` in the LOBSTER directory (`jmol_charges_mulliken.spt`, `jmol_charges_loewdin.spt`, `jmol_bandcenter_set<k>.spt`); it loads `CONTCAR.xyz` (or `CONTCAR.cif`) and colors the atoms from the `.dat` files, so `jmol -s jmol_charges_mulliken.spt` run in that directory does the same as the Load in Jmol button. The tab says whether Jmol is known: `SELECTLOBSTER_JMOL` (the command, for instance `java -jar /path/Jmol.jar`), else the program chosen with Locate Jmol (its path is kept in `~/.selectlobster_jmol`), else `jmol`, `jmol.sh` or `jmol.bat` in the `PATH`, else a `Jmol.jar` in the usual folders (`JMOL_HOME`, `/usr/share/jmol`, `~/jmol*`, `~/Downloads/jmol*`, `C:/Program Files/Jmol*`). A `.jar` is started with `java -jar`. Jmol is a Java program: on Debian or Ubuntu `sudo apt install jmol` is enough; on Windows or macOS, unzip the binary archive of jmol.sourceforge.net anywhere, make sure Java is installed, press Locate Jmol and choose `jmol.bat`, `jmol.sh` or `Jmol.jar`.
+
+When the files of the molecular orbitals are present (or with `--mo`), the report has an MO tab, to the right of Figure: energy, occupation, norm and the largest AO components of each orbital, with a selector when there are several k-points. A slider hides the components below a threshold, and a box filters the rows, for instance with `O3` or `2p_z`. The Jmol button at the end of each row of the table starts Jmol on the Molden file and shows that orbital (it writes `jmol_mo_selected.spt` in the LOBSTER folder, with `mo N;` then `mo fill nomesh translucent 0.4`: filled lobes, no mesh, 40 % translucent). The Jmol tab has the script `jmol_mo_k001.spt` of each k-point, which only loads `MOs_K-001.mlf`, with its Load in Jmol button; in the Jmol console, `mo 25`, `mo fill nomesh translucent 0.4`, `mo HOMO`, `mo LUMO` or `mo cutoff 0.02` show an orbital.
+
+The window uses `pywebview` (`pip install pywebview`; on Linux add a backend, for instance `pip install "pywebview[qt]"`). It is opened by a separate process, so a crash of Qt or GTK sends the page to the web browser instead of stopping selectlobster. Without pywebview, or with `--browser`, the page opens in the web browser. Under a Wayland session, `selectlobster` sets `QT_QPA_PLATFORM=wayland;xcb` for the window process unless you have set the variable yourself. If Qt still crashes on Linux, try `QT_QPA_PLATFORM=xcb` before the command. Without a screen, for instance over SSH, the report is printed. In every case the page is written in the LOBSTER directory, as `selectlobster_report.html`, and can be opened later or sent to a colleague. The tables are also available as DataFrames: `build_atoms_table`, `build_bonds_table`, `build_pairs_table`, `build_pdos_table` and `build_mo_table` in `select_lobster_gui`.
 
 ---
 
@@ -265,10 +322,14 @@ All files are written in the LOBSTER directory.
 | `pdos.csv` | one energy column, then one column per pDOS set and spin |
 | `cohp_coop.csv` | one energy column, then one column per COHP set |
 | `charges.dat`, `fragment_charges.dat` | atomic and fragment populations, charges and magnetic moments |
+| `atom_descriptors.csv` | one row per atom, descriptors for machine learning, see 6.7 |
 | `CHARGESM.dat`, `CHARGESL.dat` | per-atom Mulliken and Loewdin charges read from `CHARGE.lobster`, one value per line, to color a structure in Jmol (written only if `CHARGE.lobster` is present) |
 | `charges-LOBSTER.dat`, `bcNNNF.dat`, `bcNNNF-EF.dat` | per-atom charges from the pDOS integration and per-atom band centers, to color a structure in Jmol |
 | `pdos_cohp.html`, `pdos_cohp.svg`, `plot_pdos_cohp.py` | with `-p` |
-| `MOs_K-001.mlf` | with `--mo`, molecular orbitals in Molden format for Jmol |
+| `MOs_K-001.mlf`, `jmol_mo_k001.spt` | with the molecular orbitals, the Molden file for Jmol and the Jmol script that loads it |
+| `selectlobster_report.html` | the page of the report window, see [4.1](#window) |
+| `jmol_*.spt` | one Jmol script per coloring (charges, band centers), see [4.1](#window) |
+| `plot_pdos_cohp.py`, `plot_pdos_cohp.svg` | written by the Save button of the Figure tab |
 
 The report ends with a recall of the Jmol commands that use the `.dat` files. The Python script written with `-p` reads the two CSV files, so a figure can be restyled without rerunning the analysis. Axes follow the convention quantity / unit, for example $E - E_\mathrm{F}$ / eV.
 
@@ -327,10 +388,12 @@ For a magnetic system, quote the center of each spin channel and their differenc
 
 ### 6.3 Spin-polarized calculations
 
-For two-spin runs, every quantity of the pDOS report is given for alpha and beta separately, followed by the beta minus alpha difference of the band centers. The beta DOS is stored with a negative sign in `pdos.csv`, as in the plots. The atomic population table includes the magnetic moment per atom, and the fragment table the magnetic moment per fragment.
+For two-spin runs, every quantity of the pDOS report is given for alpha, for beta and for their sum (`a+b`). The band center and the width of the sum are those of the alpha + beta DOS, weighted by the populations of the two spins, and not the mean of the two band centers. The sum is the quantity to use to discuss the chemical bond, and it is the one drawn in the plots and used for the Jmol band-center scripts. The `alpha - beta` line gives the difference of the band centers of the two spins, an exchange splitting. It is the same for `BandC_F` and `BandC_F0`, because the Fermi level is common to both spins. The beta DOS is stored with a negative sign in `pdos.csv`, as in the plots. The atomic population table includes the magnetic moment per atom, and the fragment table the magnetic moment per fragment.
 
 <a id="recipe-convergence"></a>
 ### 6.4 Numerical convergence
+
+Every run starts with a block `LOBSTER settings` that recalls the parameters of the LOBSTER calculation, read from `lobsterin` and `lobsterout`: version and threads, basis set and basis functions, energy window and step, smearing, number of decimals, the bonds of the `cohpGenerator` lines, the other active keywords, the spilling and the wall time. The block is skipped if the two files are not in the folder.
 
 ```bash
 selectlobster --convergence
@@ -342,7 +405,7 @@ Since LOBSTER 5.0 the integrals of `ICOHPLIST.lobster` are analytic, so they do 
 
 A protocol to test the sensitivity of a system, for example for a first series of calculations:
 
-1. Set `gaussianSmearingWidth` to 0.1 in `lobsterin` and `GAUSSIAN 0.1` in the control file, so that the same width is used by both tools.
+1. Set `gaussianSmearingWidth` to 0.1 in `lobsterin` and leave `GAUSSIAN` out of the control file, so that the same width is used by both tools. A `GAUSSIAN` value that differs from the one of LOBSTER triggers a warning.
 2. Set `useDecimalPlaces` to 7.
 3. Choose `COHPstartEnergy` deep enough to contain all the electrons of the basis, and `COHPendEnergy` a few eV above the Fermi level.
 4. Run LOBSTER with an increasing number of points, `COHPsteps`, for example 2800, 7000 and 14000 for a 75 eV window.
@@ -488,19 +551,80 @@ Before comparing, check that the systems use the same basis, smearing, energy st
 
 ---
 
----
-
 <a id="python-api"></a>
+### 6.7 Per-atom descriptors for machine learning
+
+The Atomic Population table of the report already shows part of it: the populations and charges with the smearing window, the charge of LOBSTER, the valence, the oxidation score, the number of contacts and the sum and the mean of their -ICOHP in eV, the mean also in kcal.mol-1, the sum of their ICOBI, which is the sum of the bond orders of the atom, and the far valence `Vfar`, with a `-` for a missing value. The strongest and the weakest contact are only in the file.
+
+Each run writes `atom_descriptors.csv`, with one row per atom, and `--atom-table` also prints it. The columns are the element, the role (`core` or `surface` when a `CoreSurfaceAtoms.dat` is given), the Mulliken and Löwdin charges, the magnetic moment, the total valence of `Valences.lobster`, the oxidation score of `OxidationScores.lobster`, and the statistics of the contacts of the atom in `ICOHPLIST.lobster` (number, sum, mean, strongest and weakest -ICOHP), and the sum, the mean and the largest ICOBI of its contacts in `ICOBILIST.lobster` (`icobi_sum`, `icobi_mean`, `icobi_max`), and `valence_far`, the valence minus the sum of the ICOBI. Quantities have their unit in the header, as in `q_mulliken / e`.
+
+The two last columns, `d_center / eV` and `d_electrons`, are filled for the atoms of the transition metals only, since a d band is not defined for the other elements, and are left empty for them. The center uses the same window as the BandC_F of the report and is given relative to the Fermi level.
+
+A few points to keep in mind:
+
+- the contacts are the ones of the `cohpGenerator` lines, and a bond is counted in full for each of its two atoms;
+- the magnetic moment is alpha minus beta, as the magnetization of VASP, so the sum over all the atoms is comparable to the value of the `OUTCAR`;
+- the ICOBI of a contact is the bond order of the pair, summed over the spins; the valence of LOBSTER is the sum of the ICOBI of the atom with all the other atoms (Reitz et al., Chem. Sci. 2026), so the far valence, which is the valence minus the sum over the contacts of the `cohpGenerator` lines, is the bond order with the atoms that these lines do not list, for instance the second neighbours; it is zero when all the neighbours are listed, as for the central atom of a cluster, and a wider distance range of the lines makes the sum of the ICOBI converge to the valence, which is also a check of the files;
+- the valence and the oxidation score are formal quantities, and the oxidation score is not a charge transfer, which is given by the charges.
+
+```python
+from pyphyschemtools.select_lobster import atom_descriptor_table
+
+table = atom_descriptor_table(Ru13L)
+```
+
+### 6.8 Integration limit for a molecule or an insulator
+
+VASP places the Fermi level of a molecule or of an insulator anywhere in the HOMO-LUMO gap, in practice a few tenths of an eV above the HOMO. A HOMO peak broadened by the Gaussian smearing of LOBSTER is then cut when the pDOS is integrated up to this level, and the populations do not add up to the number of electrons. For the isolated ethanoic acid, with a smearing of 0.1 eV and a HOMO 0.10 eV below the Fermi level, the total is 23.8 electrons instead of 24 and the populations of the oxygen atoms differ from the ones of LOBSTER by 0.1 to 0.15 electron.
+
+By default, `selectlobster` reads the bands and the occupations of the last step of the `OUTCAR`. If no occupation is fractional and the gap is at least 0.5 eV, it integrates the pDOS up to the middle of the gap. A message in red at the start of the report gives the HOMO, the LUMO, the gap and the shift. The populations of the isolated acid then agree with the Mulliken populations of LOBSTER, and the total is 24.0 electrons.
+
+The shift concerns the integration of the pDOS only, that is the populations, the charges, the fragments, the electron counts, the band centers of the occupied window and the d electrons of the atom table. The COHP integration, which is compared with `ICOHPLIST.lobster`, and all the energy references keep the Fermi level of VASP. The option `--ef-no-mid-gap` restores the previous behaviour. A metal, a system with fractional occupations and an open-shell system whose LUMO lies below the HOMO are never shifted.
+
+The electron summary then reads `EF + midgap only` and `EF + midgap + smearing`. The percentage after `%spilling` is the integrated number of electrons minus the electron count of VASP, over that count, and the absolute charge spilling of LOBSTER is recalled below. The two are different quantities: the first measures what is lost by the integration limit, the second what the projection onto the local basis does not describe in the occupied bands.
+
+
+### 6.9 Charge anomaly check
+
+After the population table, the total charge obtained from the pDOS integration (column `w. smearing`) is compared with the sum of the Mulliken charges of LOBSTER. When the two differ by more than 0.05 `e`, a red message reports an anomaly. The second line of the message depends on the origin of the `GAUSSIAN` width:
+
+- If `GAUSSIAN` is absent from the control file, the width is read from LOBSTER and the two charges are expected to agree. The message then suggests defining another value of `GAUSSIAN` in the control file.
+- If `GAUSSIAN` is defined and equal to the smearing of LOBSTER, the charges are also expected to agree, and the suggestion is the same.
+- If `GAUSSIAN` is defined and differs from the smearing of LOBSTER, the difference is probably due to this choice. The message then suggests removing the directive, so that the value of LOBSTER is used.
+
+### 6.10 Sum of the oxidation scores
+
+The sum of the `ox` column is printed at the bottom of the Atomic Descriptors table, on the totals row, like the sums of the charges. The ab initio oxidation scores redistribute the electrons of the system, so their sum must equal the total charge of the system, 0 for a neutral one. When it differs by more than 0.05 `e` from the sum of the Mulliken charges of LOBSTER, a red message reports the anomaly.
+
+The oxidation score of an atom depends on the differences between the density-matrix populations of the orbitals it is bonded to, amplified by an error function (parameter `a = 10`). In a metal cluster made of a single element, small differences of population between inequivalent atoms can therefore give scores that differ by several tenths of an electron, while the Mulliken charges differ by a few hundredths. In such systems the score is a sensitive indicator of the bonding environment rather than a real oxidation state, and it is better used for heteronuclear bonds. The definition is given by L. S. Reitz, P. C. Mueller and R. Dronskowski, Chem. Sci. 2026, 17, 20431-20445.
+
+### 6.11 Valence, bond orders and far valence
+
+The valence of an atom comes from `Valences.lobster`, written by LOBSTER 6. Following Reitz, Müller and Dronskowski (*Chem. Sci.* **2026**, *17*, 20431-20445), it is the sum of the bond orders of the atom with all the other atoms, the generalization to solids of the Wiberg bond index. The bond order of a pair is its integrated COBI at the Fermi level, the ICOBI of `ICOBILIST.lobster`, which `selectlobster` sums over the spins. The orbital valences of the file are summed over the orbitals and the spins to give the `valence` column.
+
+The `ICOBIs` column is the sum of the ICOBI of the contacts of the atom, that is of the pairs of the `cohpGenerator` lines of the `lobsterin`. The valence counts all the atoms, so the `Vfar` column, which is the valence minus `ICOBIs`, is the bond order with the atoms that these lines do not list, such as the second neighbours. In the Ru13 cluster, the central atom has no far valence, since its 12 neighbours are all the other atoms, whereas the surface atoms have about 1.3, shared among the six atoms that are not their neighbours. In a metal these distant bonds are not negligible, and the far valence measures how much the bonding of an atom is delocalized.
+
+Two lines of the report use the same quantities for groups of bonds. In the COHP analyses, each `cohpGenerator` line is a family of bonds, such as the Ru-Ru, core-surface or C-O pairs, and the line `Integrated COBI (read)` gives the sum of the bond orders of its pairs, the mean per pair and the ratio -ICOHP/ICOBI, which is the energy per unit of bond order. The families are the ones of the control file, so they are chosen as for the COHP, with no new directive. Under the Atomic Descriptors table, the line `Bond order of the listed contacts` compares the sum of the ICOBIs with the sum of the valences, which both count every pair twice, so the ratio is the share of the total bond order that the listed pairs carry. It is shown in yellow under 90 %, since the remaining pairs are then not in the `cohpGenerator` lines. For the Ru13 cluster, 42 pairs of the 78 are listed and they carry 73 % of the total bond order.
+
+Three consequences for the use of the columns:
+
+- `ICOBIs` is the part of the bonding that the chosen contacts carry, and it depends on the `cohpGenerator` lines;
+- the `valence` does not depend on them, since LOBSTER sums over all the pairs;
+- with a distance range wide enough to include all the atoms, `ICOBIs` converges to the `valence` and `Vfar` to zero, which also checks the files.
+
+The energy-resolved bond order is also drawn. When `COBICAR.lobster` is present and has the same pairs, spins and energy grid as `COHPCAR.lobster`, the figure `pdos_cohp.svg` has a COBI panel to the right of the COHP panel. It has the same width, the same colours and the same opacities as the COHP panel, since it describes the same families, and it shares the energy axis. COBI is positive for a bonding level and negative for an antibonding one, so the sign is the one of -COHP. Its unit is eV$^{-1}$, like a density of states, and its integral up to the Fermi level is the ICOBI of the family. The script `plot_pdos_cohp.py` and the file `cohp_coop.csv` carry the same curves, in the columns `cobi_<k>`. Without `COBICAR.lobster`, the figure is the one with two panels, unchanged. In a notebook, `plot_pdos_cohp_figure(..., show_cobi=False)` keeps the two panels.
+
 ## 7. Using selectlobster in a Jupyter notebook
 
 The module does everything the command does, and gives the results as pandas DataFrames, so a notebook is the natural place to explore a calculation, test a window and draw figures. There are two ways to work.
 
+
 ### 7.1 Run the command from a cell
 
-`main` takes the same options as the command line, as a list of strings, and prints the same report in the output of the cell. It returns the exit code, 0 when everything went well.
+`main` takes the same options as the command line, as a list of strings, and prints the same report in the output of the cell. In a notebook the terminal report is the default; add `--window` to open the window. It returns the exit code, 0 when everything went well.
 
 ```python
-from pyphyschemtools.lobster_select import main
+from pyphyschemtools.select_lobster import main
 
 main(["-d", "Ru13IC-Ethanoate-H"])                 # full report
 main(["-d", "Ru13IC-Ethanoate-H", "--dband-scan"])  # report and d-band scan
@@ -515,27 +639,26 @@ This is the better choice when you want to use the numbers. The cells below foll
 **Cell 1. Read and analyze.** The directory can also be a `.zip` archive.
 
 ```python
-from pyphyschemtools.lobster_select import LobsterSelect
+from pyphyschemtools.select_lobster import SelectLobster
 
-run = LobsterSelect(
+Ru13L = SelectLobster(
     structure_file="CONTCAR",
     control_file="selectLOBSTER.in",
     lobster_dir="Ru13IC-Ethanoate-H",
 )
-run.run()
 ```
 
-Five timed steps are printed while the files are read and analyzed. Warnings, for instance about the number of decimals written by LOBSTER, appear in the output of the cell.
+The analysis starts when the object is created. Five timed steps are printed while the files are read and analyzed. Give `auto_run=False` to change a setting first, such as `Ru13L.compute_coop = True`, and call `Ru13L.run()` afterwards. Warnings, for instance about the number of decimals written by LOBSTER, appear in the output of the cell.
 
-**Cell 2. What is in `run`.**
+**Cell 2. What is in `Ru13L`.**
 
 | Attribute | Content |
 |---|---|
-| `run.pdos_profiles` | dict of DataFrames, one per `pdos` or `pdosadd` line in the order of the control file, starting at 1, plus the key `"total"` |
-| `run.cohp_coop_profiles` | dict of DataFrames, one per `cohpGenerator` line, same numbering |
-| `run.charges` | one row per atom, with populations, charge and magnetic moment |
-| `run.fragment_charges` | one row per `pdosadd` fragment, or `None` |
-| `run.cohp_header.e_fermi` | Fermi energy on the absolute scale of the profiles, in eV |
+| `Ru13L.pdos_profiles` | dict of DataFrames, one per `pdos` or `pdosadd` line in the order of the control file, starting at 1, plus the key `"total"` |
+| `Ru13L.cohp_coop_profiles` | dict of DataFrames, one per `cohpGenerator` line, same numbering |
+| `Ru13L.charges` | one row per atom, with populations, charge and magnetic moment |
+| `Ru13L.fragment_charges` | one row per `pdosadd` fragment, or `None` |
+| `Ru13L.cohp_header.e_fermi` | Fermi energy on the absolute scale of the profiles, in eV |
 
 A pDOS DataFrame has the columns `energy`, `dos_alpha` and, for a spin-polarized run, `dos_beta`. The beta DOS is stored with a negative sign, so that it can be plotted below the alpha DOS directly. The band moments of each spin are in `df.attrs["band_metrics"]["alpha"]` and `["beta"]`.
 
@@ -544,8 +667,8 @@ A pDOS DataFrame has the columns `energy`, `dos_alpha` and, for a spin-polarized
 ```python
 import matplotlib.pyplot as plt
 
-df = run.pdos_profiles[3]
-e_f = run.cohp_header.e_fermi
+df = Ru13L.pdos_profiles[3]
+e_f = Ru13L.cohp_header.e_fermi
 
 fig, ax = plt.subplots(figsize=(4, 6))
 ax.plot(df["dos_alpha"], df["energy"] - e_f, label="alpha")
@@ -559,21 +682,25 @@ ax.legend()
 **Cell 4. Ready-made figures.**
 
 ```python
-from pyphyschemtools.lobster_select import plot_pdos_cohp_figure, plot_pdos_cohp_html
+from pyphyschemtools.select_lobster import plot_pdos_cohp_figure, plot_pdos_cohp_html
 
 # static figure, matplotlib: pDOS sets 3, 8 and 9 and COHP sets 1 to 3
-fig, axes = plot_pdos_cohp_figure(run, pdos_keys=[3, 8, 9], cohp_keys=[1, 2, 3])
+fig, axes = plot_pdos_cohp_figure(Ru13L, pdos_keys=[3, 8, 9], cohp_keys=[1, 2, 3])
+# axes is (ax_cohp, ax_cobi, ax_pdos) if COBICAR.lobster is available
 fig.savefig("pdos_cohp.svg")
 
+# the energy window can be given here, e_min and e_max in eV, and then takes precedence over EMIN and EMAX of the control file
+# fig, axes = plot_pdos_cohp_figure(Ru13L, pdos_keys=[3], cohp_keys=[1], e_min=-20)
+
 # interactive figure, plotly
-plot_pdos_cohp_html(run, pdos_keys=[3], cohp_keys=[1]).show()
+plot_pdos_cohp_html(Ru13L, pdos_keys=[3], cohp_keys=[1]).show()
 ```
 
 **Cell 5. Test a window, as in [6.2](#recipe-dband).**
 
 ```python
 import pandas as pd
-from pyphyschemtools.lobster_select import band_center_scan
+from pyphyschemtools.select_lobster import band_center_scan
 
 offsets = (0, 2, 4, 6)
 scan = band_center_scan(df, e_fermi=e_f, emax_offsets=offsets, e_min=-20.0)
@@ -584,18 +711,18 @@ pd.DataFrame({
 }).round(2)
 ```
 
-The same text report as `--dband-scan` is available with `format_band_center_scan(run)`, and the one of `--convergence` with `format_convergence_report(run)`. Both return a string to `print`.
+The same text report as `--dband-scan` is available with `format_band_center_scan(Ru13L)`, and the one of `--convergence` with `format_convergence_report(Ru13L)`. Both return a string to `print`.
 
 **Cell 6. One value per atom.** The per-atom band center of the orbitals of a pDOS set, on the occupied states, is the quantity used to color a structure in Jmol. As a table, it can be merged with the charges and used as a descriptor.
 
 ```python
 bc = pd.DataFrame({
-    "atom": range(1, run.structure.n_atoms + 1),
-    "symbol": run.structure.symbols,
-    "bc_alpha / eV": run.per_atom_band_center_f(3, spin="alpha"),
-    "bc_beta / eV": run.per_atom_band_center_f(3, spin="beta"),
+    "atom": range(1, Ru13L.structure.n_atoms + 1),
+    "symbol": Ru13L.structure.symbols,
+    "bc_alpha / eV": Ru13L.per_atom_band_center_f(3, spin="alpha"),
+    "bc_beta / eV": Ru13L.per_atom_band_center_f(3, spin="beta"),
 })
-bc.merge(run.charges[["atom", "charge"]], on="atom")
+bc.merge(Ru13L.charges[["atom", "charge"]], on="atom")
 ```
 
 <div class="rqE">
@@ -616,7 +743,7 @@ For the molecular orbitals, the simplest way in a notebook is `main(["-d", "Ru13
 * The following features of the Fortran tool are not ported yet: explicit `alpha` and `beta` selectors in `cohpGenerator`, the average d-band center of the neighbours, and the generalized coordination number.
 * The reports of the Fortran tool and of `selectlobster` agree to the printed precision for COHP, pDOS moments, populations and charges. The differences found so far concern the custom-window bandwidth, which `selectlobster` restricts to the chosen window, whereas the Fortran value does not follow it, and a 0.02 eV gap on `BandC_F` for one list-based set.
 * Parallelization is not addressed, so very large files are read serially.
-* LOBSTER features that appear in its recent versions, such as COBI, valences and oxidation scores, or the `molecule` keyword for fragment orbitals, are not parsed.
+* LOBSTER features that appear in its recent versions are only partly parsed: the ICOBI of the pairs, the valences and the oxidation scores are read, whereas the multicenter COBI and the `molecule` keyword for fragment orbitals are not.
 
 ---
 
@@ -629,15 +756,16 @@ References 1 to 4 are the ones the COHP reference page of the Dronskowski group 
 2. V. L. Deringer, A. L. Tchougréeff, R. Dronskowski, Crystal orbital Hamilton population (COHP) analysis as projected from plane-wave basis sets, *J. Phys. Chem. A* **2011**, *115*, 5461-5466. DOI: 10.1021/jp202489s
 3. S. Maintz, V. L. Deringer, A. L. Tchougréeff, R. Dronskowski, Analytic projection from plane-wave and PAW wavefunctions and application to chemical-bonding analysis in solids, *J. Comput. Chem.* **2013**, *34*, 2557-2567. DOI: 10.1002/jcc.23424
 4. S. Maintz, V. L. Deringer, A. L. Tchougréeff, R. Dronskowski, LOBSTER: A tool to extract chemical bonding from plane-wave based DFT, *J. Comput. Chem.* **2016**, *37*, 1030-1035. DOI: 10.1002/jcc.24300
-5. R. Nelson, C. Ertural, J. George, V. L. Deringer, G. Hautier, R. Dronskowski, LOBSTER: Local orbital projections, atomic charges, and chemical-bonding analysis from projector-augmented-wave-based density-functional theory, *J. Comput. Chem.* **2020**, *41*, 1931-1940.
+5. R. Nelson, C. Ertural, J. George, V. L. Deringer, G. Hautier, R. Dronskowski, LOBSTER: Local orbital projections, atomic charges, and chemical-bonding analysis from projector-augmented-wave-based density-functional theory, *J. Comput. Chem.* **2020**, *41*, 1931-1940. DOI: 10.1002/jcc.26353
 6. P. C. Müller, C. Ertural, J. Hempelmann, R. Dronskowski, Crystal orbital bond index: covalent bond orders in solids, *J. Phys. Chem. C* **2021**, *125*, 7959-7970. DOI: 10.1021/acs.jpcc.1c00718
 7. B. Hammer, J. K. Nørskov, Why gold is the noblest of all the metals, *Nature* **1995**, *376*, 238-240. DOI: 10.1038/376238a0
 8. B. Hammer, J. K. Nørskov, Electronic factors determining the reactivity of metal surfaces, *Surf. Sci.* **1995**, *343*, 211-220. DOI: 10.1016/0039-6028(96)80007-0
-9. B. Hammer, J. K. Nørskov, Theoretical surface science and catalysis, calculations and concepts, *Adv. Catal.* **2000**, *45*, 71-129.
+9. B. Hammer, J. K. Nørskov, Theoretical surface science and catalysis, calculations and concepts, *Adv. Catal.* **2000**, *45*, 71-129. DOI: 10.1016/S0360-0564(02)45013-4
+10. (a) L. Cusinato, L. M. Martinez-Prieto, B. Chaudret, I. del Rosal, R. Poteau, Theoretical characterization of the surface composition of ruthenium nanoparticles in equilibrium with syngas, *Nanoscale* **2016**, *8*, 10974-10992. DOI: 10.1039/C6NR01191H; (b) L. Cusinato, I. del Rosal, R. Poteau, Shape, electronic structure and steric effects of organometallic nanocatalysts: relevant tools to improve the synergy between theory and experiments, *Dalton Trans.* **2017**, *46*, 378-395. DOI: 10.1039/C6DT04207D; (c) I.-T. Moraru, L. M. Martinez-Prieto, Y. Coppel, B. Chaudret, L. Cusinato, I. del Rosal, R. Poteau, A combined theoretical/experimental study highlighting the formation of carbides on Ru nanoparticles during CO hydrogenation, *Nanoscale* **2021**, *13*, 6902-6915. DOI: 10.1039/d0nr08735a; (d) L. Mallón, J. Navarro-Ruiz, C. Cerezo-Navarrete, N. Romero, I. del Rosal, J. García-Antón, R. Bofill, L. M. Martínez-Prieto, K. Philippot, R. Poteau, X. Sala, Effect of nitrogen and phosphorus doping of reduced graphene oxide in the hydrogen evolution catalytic activity of supported Ru nanoparticles, *ACS Appl. Mater. Interfaces* **2025**, *17*, 6198-6210. DOI: 10.1021/acsami.4c15547
 
 For a recent overview of the orbital-based analyses of LOBSTER, see P. C. Müller, L. S. Reitz, D. Hemker, R. Dronskowski, Orbital-based bonding analysis in solids, *Chem. Sci.* **2025**, *16*, 12212-12226. DOI: 10.1039/d5sc02936h
 
-References 7 to 9 are the ones of the d-band model. The DOI of reference 5 was not checked and is therefore not given, and reference 9 has no DOI here for the same reason.
+References 7 to 9 are the ones of the d-band model. Reference 10 gathers four applications to ruthenium and supported nanoparticles, in chronological order, from the group of the author of this tool.
 
 ---
 
@@ -645,8 +773,9 @@ References 7 to 9 are the ones of the d-band model. The DOI of reference 5 was n
 ## API reference
 
 ```{eval-rst}
-.. automodule:: pyphyschemtools.lobster_select
+.. automodule:: pyphyschemtools.select_lobster
    :members:
    :undoc-members:
    :show-inheritance:
+   :no-index:
 ```

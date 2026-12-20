@@ -108,6 +108,24 @@ pyphyschemtools.kinetics module
    :undoc-members:
    :no-index:
 
+pyphyschemtools.select_lobster module
+-------------------------------------
+
+.. automodule:: pyphyschemtools.select_lobster
+   :members:
+   :show-inheritance:
+   :undoc-members:
+   :no-index:
+
+pyphyschemtools.select_lobster_gui module
+-----------------------------------------
+
+.. automodule:: pyphyschemtools.select_lobster_gui
+   :members:
+   :show-inheritance:
+   :undoc-members:
+   :no-index:
+
 pyphyschemtools.misc module
 ---------------------------
 

@@ -88,8 +88,11 @@ For a finite model (no `pb.translational_symmetry()`), pybinding already gives t
 | `lorentzian`, `gaussian` | single-peak lineshapes, parametrized by their width at half maximum |
 | `sum_signals(linspace, peaklist, w, broadening)` | sums one lineshape per eigenvalue |
 | `plot_kdosMP(solver, lattice, ...)` | solves the model on the Monkhorst-Pack grid, broadens, plots $E = f(\text{DOS})$, prints the integrated DOS, and optionally locates the Fermi level and shades the occupied states (see [3.2](#fermi)) |
+| `plot_kmesh(lattice, nmesh_k, decorate, ...)` | overlays the Monkhorst-Pack mesh on the Brillouin zone, each point folded into the first zone |
 
 The integral of the DOS over all energies, printed by `plot_kdosMP`, must equal the number of bands (one per orbital of the unit cell); a value departing from it signals a mesh (`nmesh_k`) or energy-grid (`nmesh_E`) that is too coarse.
+
+`plot_kmesh` is a visualization aid, independent of the DOS/Fermi-level calculations: it shows how the k-points sampled by `plot_kdosMP`/`fermi_level` sit relative to the Brillouin zone and its high-symmetry points. Because the mesh is generated in the primitive cell of $\mathbf{b}_1,\mathbf{b}_2$ (a parallelogram) rather than directly in the Wigner-Seitz cell (the hexagon, for a hexagonal lattice such as graphene's), each point is folded back into the first Brillouin zone before plotting, using the reciprocal-lattice translation that brings it closest to $\Gamma$. By construction, the Monkhorst-Pack formula never samples $\kappa=\pm\tfrac12$ exactly, so no point ever lands precisely on a zone vertex — this is expected, not a defect of the mesh.
 
 <a id="fermi"></a>
 ### 3.2 Fermi level and electron occupation

@@ -71,7 +71,7 @@ The package provides a versatile ecosystem for researchers:
    :caption: ⚛️ Quantum Chemistry Corner
 
    theoryDocs/QuantumChemCorner
-   theoryDocs/SelectLOBSTER
+   theoryDocs/SelectLobster
    theoryDocs/TB
 
 .. toctree::

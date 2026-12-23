@@ -24,7 +24,11 @@ PYPROJECT="pyproject.toml"
 DIST_DIR="dist"
 
 project_name="pyphyschemtools"
-cp docs/source/theoryDocs/SelectLobster.md pyphyschemtools/SelectLobster.md
+mkdir -p pyphyschemtools/resources/doc
+cp docs/source/theoryDocs/SelectLobster.md \
+   docs/source/theoryDocs/selectlobster_*.png \
+   docs/source/theoryDocs/selectlobster_*.svg \
+   pyphyschemtools/resources/doc/
 
 USER_COMMENT="$1"
 

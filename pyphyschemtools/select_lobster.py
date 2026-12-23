@@ -50,9 +50,11 @@ import atexit
 import gzip
 import io
 import math
+import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -90,6 +92,7 @@ __all__ = [
     "format_electron_summary",
     "format_magnetic_moment_table",
     "format_fragment_table",
+    "format_fragment_bond_table",
     "format_convergence_report",
     "band_center_scan",
     "format_band_center_scan",
@@ -101,6 +104,7 @@ __all__ = [
     "plot_all_cohp",
     "plot_pdos_cohp_html",
     "plot_pdos_cohp_figure",
+    "read_density_of_energy",
     "write_pdos_cohp_plot_script",
     "jmol_coupling_lines",
     "jmol_script_items",
@@ -279,6 +283,9 @@ def _resolve_relative(path: Path, lobster_dir: Path) -> Path:
 # Structure and core/surface selection
 # ---------------------------------------------------------------------------
 
+_STRUCTURE_COPIES_DIR: Path | None = None  # set by the command line: where CONTCAR.xyz/.cif are written
+
+
 def _write_xyz_cif_if_missing(contcar_path: Path, structure=None, atoms=None) -> None:
     """Write ``CONTCAR.xyz`` and ``CONTCAR.cif`` next to `contcar_path`,
     from the pymatgen ``Structure`` or ASE ``Atoms`` object already
@@ -288,12 +295,14 @@ def _write_xyz_cif_if_missing(contcar_path: Path, structure=None, atoms=None) ->
     opening the structure in Jmol alongside the jMol coupling recall
     scripts); best-effort, so a write failure here never breaks the run.
     """
-    xyz_path = contcar_path.parent / "CONTCAR.xyz"
-    cif_path = contcar_path.parent / "CONTCAR.cif"
+    target = _STRUCTURE_COPIES_DIR or contcar_path.parent
+    xyz_path = target / "CONTCAR.xyz"
+    cif_path = target / "CONTCAR.cif"
     if xyz_path.exists() and cif_path.exists():
         return
     written = []
     try:
+        target.mkdir(parents=True, exist_ok=True)
         if structure is not None:
             if not cif_path.exists():
                 structure.to(filename=str(cif_path)); written.append(cif_path.name)
@@ -581,6 +590,8 @@ class CohpHeader:
     gsw: float = 0.2
     n_bands_int: int = -1
     n_bands_int_smearing: int = -1
+    int_level: float = float("nan")
+    int_level_smearing: float = float("nan")
 
     @classmethod
     def from_file(cls, path: str | Path, gsw: float = 0.2) -> "CohpHeader":
@@ -623,7 +634,41 @@ class CohpHeader:
             n_bands_f=n_bands_f, n_bands_f_smearing=n_bands_f_smearing,
             decimal_places=decimal_places, gsw=gsw,
             n_bands_int=n_bands_f, n_bands_int_smearing=n_bands_f_smearing,
+            int_level=e_fermi, int_level_smearing=e_fermi + gsw,
         )
+
+    def use_energy_grid(self, shifted: np.ndarray) -> bool:
+        """Replace the grid rebuilt from the header by the energies LOBSTER wrote.
+
+        The header of ``COHPCAR.lobster`` gives the first and last energies
+        with few decimals, so the evenly spaced grid built from them can be
+        off by up to one step. ``DOSCAR.lobster`` and ``DensityOfEnergy.lobster``
+        list the energies themselves, relative to the Fermi level.
+
+        Parameters
+        ----------
+        shifted : numpy.ndarray
+            First column of one of these files, ``E - E_F``, shape ``(n_bands,)``.
+
+        Returns
+        -------
+        bool
+            True if the grid was replaced. It is kept as it is when the length
+            differs, the energies are not increasing or they depart from the
+            header grid by more than two steps.
+        """
+        shifted = np.asarray(shifted, dtype=float)
+        if shifted.shape != (self.n_bands,) or self.n_bands < 2 or not np.all(np.diff(shifted) > 0):
+            return False
+        energies = shifted + self.e_fermi
+        if np.abs(energies - self.energies).max() > 2.0 * abs(self.delta_e):
+            return False
+        self.energies = energies
+        self.delta_e = float((energies[-1] - energies[0]) / (self.n_bands - 1))
+        self.n_bands_f = int(np.sum(self.energies <= self.e_fermi))
+        self.n_bands_f_smearing = int(np.sum(self.energies <= self.e_fermi + self.gsw))
+        self.set_integration_level(self.int_level - self.e_fermi)
+        return True
 
     def set_integration_level(self, shift: float) -> None:
         """Integrate the pDOS up to ``e_fermi + shift`` instead of ``e_fermi``.
@@ -641,6 +686,8 @@ class CohpHeader:
         level = self.e_fermi + shift
         self.n_bands_int = int(np.sum(self.energies <= level))
         self.n_bands_int_smearing = int(np.sum(self.energies <= level + self.gsw))
+        self.int_level = level
+        self.int_level_smearing = level + self.gsw
 
     def read_data(self, path: str | Path) -> np.ndarray:
         """Read the per-band COHP/COOP data block of this file.
@@ -759,15 +806,24 @@ def _display_comment(line: str) -> str:
     return f"{head} {sep}{tail}".rstrip() if sep else head
 
 
+_CONTROL_FILE_CONTEXT = ""          # path of the control file being read, for the warnings
+_CONTROL_FILE_WARNED: set[str] = set()
+
+
 def _warn_control_file(message: str) -> None:
     """Print a non-fatal control-file parsing warning, in red, to stderr.
 
     Used for a control-file syntax slip (a misspelled keyword, say)
     that doesn't prevent the rest of the line -- or the run -- from
     being processed: the line's recognised tokens are still applied,
-    and only the ones that weren't understood are flagged.
+    and only the ones that weren't understood are flagged. The warning
+    names the control file (with its folder) and is printed once.
     """
-    print(f"\033[91mWarning: {message}\033[0m", file=sys.stderr)
+    text = f"{message} [{_CONTROL_FILE_CONTEXT}]" if _CONTROL_FILE_CONTEXT else message
+    if text in _CONTROL_FILE_WARNED:
+        return
+    _CONTROL_FILE_WARNED.add(text)
+    print(f"\033[91mWarning: {text}\033[0m", file=sys.stderr)
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -868,6 +924,7 @@ class PdosSpec:
     add_refs: list[int] | None = None
     color: str | None = None
     max_atom: int | None = None  # atoms above this number are ignored (--diff reference)
+    atom_translation: dict[int, int] | None = None  # atom numbers of the control file -> of this run (--reaction)
     set_emin: float | None = None
     set_emax: float | None = None
     int_emin: str | None = None
@@ -876,6 +933,7 @@ class PdosSpec:
     legend: str | None = None
     plot_band_center: bool = False
     plot_band_width: bool = False
+    alpha_explicit: bool = False  # True when an ALPHA keyword was written (else PDOSCOLORS translucency applies)
     alpha: float = 0.5  # fill opacity (0-1); ALPHA <0-100> directive, default 50%
 
     def has_custom_window(self) -> bool:
@@ -935,7 +993,7 @@ class PdosSpec:
                 )
             return np.array(sorted(atoms), dtype=int)
         if self.explicit_list is not None:
-            return np.array(self.explicit_list, dtype=int)
+            return self._translated(np.array(self.explicit_list, dtype=int))
         if self.type_symbol is not None:
             if symbols is None:
                 raise ValueError("TYPE selector used but no structure symbols were provided")
@@ -951,7 +1009,19 @@ class PdosSpec:
             if core_surface is None:
                 raise ValueError("SURFACE selector used but no CoreSurfaceSelection was provided")
             return core_surface.surface
-        return np.arange(self.at1, self.at2 + 1)
+        return self._translated(np.arange(self.at1, self.at2 + 1))
+
+    def _translated(self, atoms: np.ndarray) -> np.ndarray:
+        """Atom numbers of the control file seen from this run (``--reaction``).
+
+        The control file of a reaction uses the numbering of the product. A reactant
+        has its own numbering, so the atoms that are listed by number are translated
+        through the atom map, and those without counterpart are dropped.
+        """
+        if self.atom_translation is None:
+            return atoms
+        return np.array(sorted({self.atom_translation[int(a)] for a in atoms
+                                if int(a) in self.atom_translation}), dtype=int)
 
 
 def _element(atom_token: str) -> str:
@@ -972,8 +1042,15 @@ class SelectLobsterInput:
         ``ZEFF`` directives.
     gaussian_width : float or None
         Gaussian smearing half-width in eV, from the ``GAUSSIAN``
-        directive. None if absent: `SelectLobster.read_inputs` then takes
-        the value used by LOBSTER (``lobsterout``/``lobsterin``).
+        directive when it is a number. None if absent or if the directive
+        is ``GAUSSIAN auto`` or ``GAUSSIAN lobster``: `SelectLobster.read_inputs`
+        then takes the value used by LOBSTER (``lobsterout``/``lobsterin``)
+        as a starting point, and `SelectLobster.optimise_gaussian` replaces
+        it in the ``auto`` mode.
+    gaussian_mode : {"auto", "lobster", "value"} or None
+        How the integration offset is chosen: ``auto`` optimises it by
+        electron conservation (default when the directive is absent),
+        ``lobster`` uses the smearing width of LOBSTER, ``value`` a number.
     plot_emin, plot_emax : float or None
         Default energy-axis bounds for a combined plot, from the
         ``EMIN``/``EMAX`` directives (a new "PLOT" section, so far
@@ -987,8 +1064,11 @@ class SelectLobsterInput:
         self.pdos_specs: list[PdosSpec] = []
         self.zeff: dict[str, float] = {}
         self.gaussian_width: float | None = None
+        self.gaussian_mode: str | None = None
         self.plot_emin: float | None = None
         self.plot_emax: float | None = None
+        self.pdos_palette: str | None = None        # PDOSCOLORS jmol | avogadro | default
+        self.pdos_translucency: float | None = None  # PDOSCOLORS ... translucency <0-100>
 
     @classmethod
     def from_file(cls, path: str | Path) -> "SelectLobsterInput":
@@ -1008,7 +1088,9 @@ class SelectLobsterInput:
         indices are 1-based positions in the unified, as-parsed
         ``pdos_specs`` list.
         """
+        global _CONTROL_FILE_CONTEXT
         self = cls()
+        _CONTROL_FILE_CONTEXT = str(Path(path).resolve())
         for raw_line in _read_lines(path):
             line = _strip_inline_comment(raw_line).strip()
             if not line or line.startswith("!"):
@@ -1018,9 +1100,16 @@ class SelectLobsterInput:
                 continue
             key = tokens[0].upper()
             if key == "GAUSSIAN":
-                self.gaussian_width = float(tokens[1])
+                word = tokens[1].lower()
+                if word in ("auto", "lobster"):
+                    self.gaussian_mode = word
+                else:
+                    self.gaussian_width = float(tokens[1])
+                    self.gaussian_mode = "value"
             elif key == "ZEFF":
                 self.zeff[tokens[1].upper()] = float(tokens[2])
+            elif key == "PDOSCOLORS":
+                self._parse_pdoscolors(line, tokens)
             elif key == "EMIN":
                 self.plot_emin = float(tokens[1])
             elif key == "EMAX":
@@ -1035,7 +1124,30 @@ class SelectLobsterInput:
                 # report can show what the fragment is.
                 spec.comment = _display_comment(raw_line.strip())
                 self.pdos_specs.append(spec)
+        _CONTROL_FILE_CONTEXT = ""
         return self
+
+    def _parse_pdoscolors(self, line: str, tokens: list[str]) -> None:
+        """``PDOSCOLORS [jmol|rasmol|avogadro|default] [translucency <0-100>]``."""
+        k = 1
+        while k < len(tokens):
+            word = tokens[k].lower()
+            if word in ("jmol", "rasmol", "avogadro", "default"):
+                self.pdos_palette = word; k += 1
+            elif word == "translucency" and k + 1 < len(tokens):
+                try:
+                    value = float(tokens[k + 1])
+                    if not 0.0 <= value <= 100.0:
+                        raise ValueError
+                except ValueError:
+                    _warn_control_file(f"translucency must be a number from 0 to 100 in {line.strip()!r}")
+                else:
+                    self.pdos_translucency = value
+                k += 2
+            else:
+                _warn_control_file(f"unrecognized token {tokens[k]!r} in {line.strip()!r}; expected "
+                                   "jmol, rasmol, avogadro, default or translucency <0-100>")
+                k += 1
 
     @staticmethod
     def _parse_analysis(line: str, tokens: list[str]) -> AnalysisSpec:
@@ -1080,7 +1192,7 @@ class SelectLobsterInput:
             elif tok == "LEGEND":
                 spec.legend = tokens[k + 1]; k += 2
             elif tok == "ALPHA":
-                spec.alpha = float(tokens[k + 1]) / 100.0; k += 2
+                spec.alpha = float(tokens[k + 1]) / 100.0; spec.alpha_explicit = True; k += 2
             else:
                 unrecognized.append(tokens[k]); k += 1
         if unrecognized:
@@ -1130,6 +1242,7 @@ class SelectLobsterInput:
                 k += 2
             elif tok == "ALPHA":
                 spec.alpha = float(tokens[k + 1]) / 100.0
+                spec.alpha_explicit = True
                 k += 2
             elif tok == "SET_EMAX":
                 # As in the original Fortran, tokens are applied in order and
@@ -1170,7 +1283,8 @@ class SelectLobsterInput:
         )
         if unrecognized:
             _warn_control_file(f"unrecognized token(s) in {line.strip()!r}: {', '.join(unrecognized)}")
-        return PdosSpec(comment=_display_comment(line), add_refs=refs, color=color, legend=legend, alpha=alpha)
+        return PdosSpec(comment=_display_comment(line), add_refs=refs, color=color, legend=legend, alpha=alpha,
+                        alpha_explicit="alpha" in lower_tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -1213,6 +1327,83 @@ def read_doscar(
         dos = block[:, 1:].reshape(n_bands, n_oa, n_spin)
         atom_blocks.append(DoscarAtomBlock(orbitals=orbitals, dos=dos))
     return total_dos, atom_blocks
+
+
+def read_energy_column(path: str | Path, n_bands: int, first_row: int) -> np.ndarray | None:
+    """First column (``E - E_F``) of the ``n_bands`` rows starting at line ``first_row`` (0-based), or None."""
+    try:
+        lines = _read_lines(path)
+        rows = lines[first_row: first_row + n_bands]
+        if len(rows) != n_bands:
+            return None
+        return np.array([float(r.split()[0]) for r in rows])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_density_of_energy(
+    path: str | Path, energies: np.ndarray, e_fermi: float, n_spin: int
+) -> pd.DataFrame | None:
+    """Read ``DensityOfEnergy.lobster``, the density of energy (DOE) of Kuepers et al.
+
+    The file has the layout of the total DOS of ``DOSCAR.lobster``: the
+    energy (shifted so that the Fermi level lies at 0 eV), the DOE of each
+    spin, then its integral for each spin. The DOE comprises the on-site and
+    the interatomic terms of the band-structure energy, ``DOE(E) = sum_k
+    sum_mu,nu P_mu,nu(E, k) H_mu,nu(k)``, so that its integral up to the
+    Fermi level is the band energy ``E_band`` of the whole cell (Angew.
+    Chem. Int. Ed. 2017, 56, 10204).
+
+    Parameters
+    ----------
+    path : str or Path
+        ``DensityOfEnergy.lobster``.
+    energies : numpy.ndarray
+        Energy grid of ``COHPCAR.lobster`` (eV, as plotted). The DOE is
+        used only if it has the same number of points and the same grid.
+    e_fermi : float
+        Fermi level of the same grid (eV).
+    n_spin : int
+        Number of spin channels of ``COHPCAR.lobster``.
+
+    Returns
+    -------
+    pandas.DataFrame or None
+        Columns ``energy`` (the grid of `energies`), ``doe`` and ``idoe``
+        (spin-summed, eV per eV and eV), plus ``doe_alpha``/``idoe_alpha``
+        and, if spin-polarized, ``doe_beta``/``idoe_beta``. ``attrs`` holds
+        ``band_energy`` (eV, integral up to the Fermi level) and
+        ``band_energy_spin`` (one value per spin). None if the file is
+        unusable or does not match the COHP grid.
+    """
+    n_bands = len(energies)
+    try:
+        lines = _read_lines(path)
+        if int(lines[5].split()[2]) != n_bands:  # number of energy points written by LOBSTER
+            return None
+        block = np.loadtxt(lines[6: 6 + n_bands], ndmin=2)
+    except (OSError, ValueError, IndexError):
+        return None
+    if block.shape != (n_bands, 1 + 2 * n_spin):
+        return None
+    shifted = block[:, 0]
+    step = float(energies[1] - energies[0]) if n_bands > 1 else 1.0
+    # The grid of the COHP header is built from the rounded first and last energies, so it may differ
+    # from the rows by up to one step at the top of the window.
+    if not np.allclose(shifted + e_fermi, energies, atol=1.5 * abs(step)):
+        return None
+    doe = block[:, 1: 1 + n_spin]
+    idoe = block[:, 1 + n_spin:]
+    data = {"energy": np.asarray(energies, dtype=float), "doe": doe.sum(axis=1), "idoe": idoe.sum(axis=1)}
+    names = ["alpha", "beta"][:n_spin]
+    for i, name in enumerate(names):
+        data[f"doe_{name}"] = doe[:, i]
+        data[f"idoe_{name}"] = idoe[:, i]
+    df = pd.DataFrame(data)
+    per_spin = [float(np.interp(0.0, shifted, idoe[:, i])) for i in range(n_spin)]
+    df.attrs["band_energy_spin"] = per_spin
+    df.attrs["band_energy"] = float(sum(per_spin))
+    return df
 
 
 def read_charge_lobster(
@@ -1359,6 +1550,25 @@ def _trapezoid(values: np.ndarray, hi: int) -> float:
     return float(values[1:hi].sum() + values[0: hi - 1].sum())
 
 
+def _integral_to_energy(values: np.ndarray, header: "CohpHeader", level: float) -> float:
+    """Integral of a DOS curve from the bottom of the window up to the energy `level`.
+
+    Trapezoidal rule on the grid of LOBSTER, plus the fraction of the last
+    energy step lying below `level` (linear interpolation of the curve). The
+    result does not jump when `level` crosses a grid point, so it does not
+    depend on the energy step of LOBSTER.
+    """
+    d_e = header.delta_e
+    energies = header.energies
+    n = int(np.sum(energies <= level))
+    total = _trapezoid(values, n) * d_e / 2.0
+    if 1 <= n < len(values):
+        frac = (level - energies[n - 1]) / d_e
+        v_level = values[n - 1] + frac * (values[n] - values[n - 1])
+        total += frac * d_e * (values[n - 1] + v_level) / 2.0
+    return total
+
+
 def _band_metrics(dos: np.ndarray, header: "CohpHeader") -> dict[str, float]:
     """Band center/width and integrated DOS for one DOS curve (any atom
     or group of atoms), with and without the Fermi-smearing window.
@@ -1377,11 +1587,22 @@ def _band_metrics(dos: np.ndarray, header: "CohpHeader") -> dict[str, float]:
     bc = (absd * energies).sum() / sum_all if sum_all else 0.0
     bw_f = (absd[:n_f] * (energies[:n_f] - bc_f) ** 2).sum() / sum_f if sum_f else 0.0
     bw = (absd * (energies - bc) ** 2).sum() / sum_all if sum_all else 0.0
-    i_dos_ef = _trapezoid(dos, n_f) * d_e / 2.0
-    i_dos_efs = _trapezoid(dos, n_fs) * d_e / 2.0
+    # Conduction band: the empty states of the window. It starts above the integration level of the
+    # electron count (E_F + the smearing offset), and never below E_F, which ends the valence window
+    # of the moments above: the two bands are disjoint, so no state is counted in both.
+    n_c = max(n_f, header.n_bands_int_smearing)
+    sum_c = absd[n_c:].sum()
+    if sum_c:
+        bc_c = float((absd[n_c:] * energies[n_c:]).sum() / sum_c)
+        bw_c = float((absd[n_c:] * (energies[n_c:] - bc_c) ** 2).sum() / sum_c)
+    else:
+        bc_c = bw_c = float("nan")
+    i_dos_ef = _integral_to_energy(dos, header, header.int_level)
+    i_dos_efs = _integral_to_energy(dos, header, header.int_level_smearing)
     return {
         "band_center_fermi_window": bc_f, "band_center": bc,
         "bandwidth_fermi_window": bw_f, "bandwidth": bw,
+        "band_center_conduction": bc_c, "bandwidth_conduction": bw_c,
         "integrated_dos_fermi": i_dos_ef, "integrated_dos_smearing": i_dos_efs,
     }
 
@@ -1463,14 +1684,20 @@ class SelectLobster:
         compute_coop: bool = False,
         ef_mid_gap: bool = True,
         auto_run: bool = True,
+        gaussian: str | float | None = None,
     ) -> None:
         lobster_dir = _extract_zip_if_needed(Path(lobster_dir))
+        self._gaussian_arg = gaussian
         # COOP is never plotted (COHP is the only property actually used --
         # see read_cohp_coop/compute_cohp_coop_profiles); reading/computing
         # it at all is opt-in.
         self.compute_coop = compute_coop
         # --diff reference: ignore the atoms of the control file that the structure lacks
         self.clip_to_structure = False
+        # --reaction: function of the symbols of this run that gives {atom of the control file: atom of this run}
+        self.atom_translation_factory = None
+        # --reaction: core/surface atoms of the product, translated for a reactant that has no file of its own
+        self.core_surface_of_product: CoreSurfaceSelection | None = None
         # Actual reading of these files (CONTCAR/POSCAR, core/surface,
         # selectLOBSTER.in, OUTCAR) is deferred to `read_inputs`, called
         # from `run`, so it can be timed as a single "startup" step --
@@ -1492,15 +1719,20 @@ class SelectLobster:
         self.icoop: np.ndarray | None = None
         self.icobi: np.ndarray | None = None
         self.cobi_data: np.ndarray | None = None
+        self.doe_data: pd.DataFrame | None = None
+        self.energy_grid_source: str = "header of COHPCAR.lobster"
         self.total_dos: np.ndarray | None = None
         self.atom_blocks: list[DoscarAtomBlock] | None = None
         self.cohp_coop_profiles: dict[int, pd.DataFrame] = {}
         self.pdos_profiles: dict[int, pd.DataFrame] = {}
         self.charges: pd.DataFrame | None = None
         self.fragment_charges: pd.DataFrame | None = None
+        self.fragment_bonds: pd.DataFrame | None = None
         self.outcar_electron_count: tuple[float, float] | None = None
         self.ef_mid_gap = ef_mid_gap
         self.gaussian_from_input = True
+        self.gaussian_mode = "value"
+        self.gaussian_opt: dict | None = None
         self.mid_gap: dict | None = None
         self.mos: MolecularOrbitals | None = None
         self.timings: dict[str, float] = {}
@@ -1530,22 +1762,91 @@ class SelectLobster:
             CoreSurfaceSelection.from_file(core_surface_file)
             if core_surface_file else None
         )
+        if (self.core_surface is None and self.core_surface_of_product is not None
+                and self.atom_translation_factory is not None):
+            tr = self.atom_translation_factory(self.structure.symbols)
+            prod = self.core_surface_of_product
+            self.core_surface = CoreSurfaceSelection(
+                core=np.array(sorted({tr[int(a)] for a in prod.core if int(a) in tr}), dtype=int),
+                surface=np.array(sorted({tr[int(a)] for a in prod.surface if int(a) in tr}), dtype=int))
         # control file is parsed once GAUSSIAN is known, so headers can use the right smearing width
         self.read_control()
-        self.gaussian_from_input = self.control.gaussian_width is not None
-        if not self.gaussian_from_input:
-            sigma = read_lobster_smearing(self.lobster_dir)
+        # Integration offset above the limit ("GAUSSIAN"): a number, "lobster"
+        # (smearing width of LOBSTER) or "auto" (optimised, the default).
+        arg = self._gaussian_arg
+        mode, value = self.control.gaussian_mode, self.control.gaussian_width
+        if arg is not None:
+            if isinstance(arg, str) and arg.lower() in ("auto", "lobster"):
+                mode, value = arg.lower(), None
+            else:
+                mode, value = "value", float(arg)
+        if mode is None:
+            mode = "auto"
+        self.gaussian_mode = mode
+        self.gaussian_from_input = mode == "value"
+        self.control.gaussian_mode = mode
+        self.control.gaussian_width = value if mode == "value" else None
+        self.lobster_sigma = read_lobster_smearing(self.lobster_dir)
+        if mode != "value":
+            sigma = self.lobster_sigma
             if sigma is None:
-                raise FileNotFoundError(
-                    "no GAUSSIAN directive in the control file and no Gaussian smearing "
-                    f"width found in lobsterout or lobsterin in {self.lobster_dir}: "
-                    "add the missing file or a 'GAUSSIAN width' line to the control file."
-                )
+                if mode == "lobster":
+                    raise FileNotFoundError(
+                        "no Gaussian smearing width found in lobsterout or lobsterin in "
+                        f"{self.lobster_dir}: add the missing file or a 'GAUSSIAN width' "
+                        "line to the control file."
+                    )
+                sigma = 0.1  # starting value of the optimisation, replaced afterwards
             self.control.gaussian_width = sigma
         if self.clip_to_structure:
             for spec in self.control.pdos_specs:
                 spec.max_atom = self.structure.n_atoms
+        if self.atom_translation_factory is not None:
+            translation = self.atom_translation_factory(self.structure.symbols)
+            for spec in self.control.pdos_specs:
+                spec.atom_translation = translation
+        self.apply_pdos_palette()
         self.read_outcar_summary()
+
+    def apply_pdos_palette(self) -> None:
+        """Give each pDOS set without ``color`` the colour of its element, and set the default translucency.
+
+        The palette is that of ``PDOSCOLORS`` (Jmol by default; ``default`` keeps the cycle of
+        matplotlib). A set whose atoms are all of one element takes the colour of that element,
+        the next sets of the same element take darker and lighter shades of it. A set with
+        several elements, and an element that the palette does not know, keep the cycle of
+        matplotlib. ``PDOSCOLORS ... translucency t`` sets the opacity ``1 - t/100`` of the
+        fill of the sets that have no ``alpha`` of their own.
+        """
+        specs = self.control.pdos_specs
+        palette = self.control.pdos_palette or "jmol"
+        if palette != "default":
+            table = {**ELEMENT_PALETTES["jmol"], **ELEMENT_PALETTES[palette]}   # RasMol has 28 elements only
+            symbols = [str(x).capitalize() for x in self.structure.symbols]
+            todo: list[tuple["PdosSpec", str]] = []
+            taken: list[str] = []
+            for spec in specs:
+                if spec.color:
+                    if re.fullmatch(r"#[0-9a-fA-F]{6}", spec.color):
+                        taken.append(spec.color.lower())
+                    continue
+                try:
+                    atoms = spec.atom_indices(self.core_surface, specs, self.structure.symbols)
+                except ValueError:
+                    continue
+                elements = {symbols[int(a) - 1] for a in atoms if 0 < int(a) <= len(symbols)}
+                if len(elements) != 1:
+                    continue
+                element = next(iter(elements))
+                if element in table:
+                    todo.append((spec, table[element]))
+            for (spec, _), color in zip(todo, distinct_set_colors([b for _, b in todo], taken)):
+                spec.color = color
+        translucency = self.control.pdos_translucency
+        if translucency is not None:
+            for spec in specs:
+                if not spec.alpha_explicit:
+                    spec.alpha = 1.0 - translucency / 100.0
 
     def read_outcar_summary(self) -> None:
         """Read VASP's total electron count/magnetization from OUTCAR, if present.
@@ -1587,6 +1888,112 @@ class SelectLobster:
         self.cohp_header.set_integration_level(info["shift"])
         self.mid_gap = info
 
+    def optimise_gaussian(self) -> None:
+        """Choose the integration offset (``GAUSSIAN``) by electron conservation.
+
+        Only in the ``auto`` mode. The pDOS of all the atoms is integrated up
+        to ``E_lim + x``, where ``E_lim`` is the Fermi level of VASP (or the
+        middle of the gap, see `apply_mid_gap`), and ``x`` is searched between
+        -0.3 and +0.5 eV so that the integrated number of electrons equals the
+        sum of the valence charges (``ZEFF``). When the curve is flat around
+        the target (a gap), the middle of the plateau is taken.
+
+        The result is checked against LOBSTER: the mean absolute error (MAE)
+        of the atomic charges versus the Mulliken charges of ``CHARGE.lobster``
+        is reported at the optimum, at ``x = 0`` and at ``x`` = the smearing
+        width of LOBSTER. Details are stored in `self.gaussian_opt`.
+        """
+        self.gaussian_opt = None
+        if self.gaussian_mode != "auto" or self.atom_blocks is None:
+            return
+        h = self.cohp_header
+        d_e = h.delta_e
+        zeff = self.control.zeff
+        symbols = list(self.structure.symbols)
+        if all(sym.upper() in zeff for sym in symbols):
+            z = np.array([zeff[sym.upper()] for sym in symbols], dtype=float)
+            target = float(z.sum())
+        elif self.outcar_electron_count is not None:
+            z = np.array([zeff.get(sym.upper(), 0.0) for sym in symbols], dtype=float)
+            target = float(self.outcar_electron_count[0])
+        else:
+            self.gaussian_opt = {"failed": "no ZEFF for every element and no OUTCAR: optimisation skipped"}
+            self._use_lobster_sigma()
+            return
+        curves = np.zeros((len(symbols), h.n_bands))
+        for i, block in enumerate(self.atom_blocks):
+            for oi, orb in enumerate(block.orbitals):
+                if _orbital_kind(orb) not in ("S", "P", "D"):
+                    continue
+                for ispin in range(h.n_spin):
+                    curves[i] += block.dos[:, oi, ispin]
+        # cumulative integral from the bottom of the window to each grid energy
+        cum = np.zeros_like(curves)
+        cum[:, 1:] = np.cumsum((curves[:, 1:] + curves[:, :-1]) * d_e / 2.0, axis=1)
+
+        def pops_at(x: float) -> np.ndarray:
+            """Per-atom populations integrated up to E_lim + x (continuous x)."""
+            energy = level + x
+            pos = (energy - h.energies[0]) / d_e
+            k = int(min(max(np.floor(pos), 0), h.n_bands - 2))
+            frac = min(max(pos - k, 0.0), 1.0)
+            return cum[:, k] + frac * (cum[:, k + 1] - cum[:, k])
+
+        shift = self.mid_gap["shift"] if self.mid_gap is not None else 0.0
+        level = h.e_fermi + shift
+        xs = np.round(np.arange(-0.3, 0.5001, 0.001), 4)
+        total = np.array([pops_at(x).sum() for x in xs])
+        dn = total - target
+        tol = 0.02
+        k0 = int(np.argmin(np.abs(dn)))
+        converged = bool(abs(dn[k0]) <= tol)
+        a = b = k0
+        if converged:
+            while a > 0 and abs(dn[a - 1]) <= tol:
+                a -= 1
+            while b < len(xs) - 1 and abs(dn[b + 1]) <= tol:
+                b += 1
+        x_opt = float(round(0.5 * (xs[a] + xs[b]), 3))
+        slope = float((pops_at(x_opt + 0.05).sum() - pops_at(x_opt - 0.05).sum()) / 0.1)
+        mulliken = None
+        try:
+            path = _find_lobster_file(self.lobster_dir, "CHARGE.lobster")
+            mulliken = np.asarray(read_charge_lobster(path, self.structure.n_atoms), dtype=float)
+        except (FileNotFoundError, OSError, ValueError):
+            pass
+
+        def mae_at(x: float) -> float | None:
+            if mulliken is None:
+                return None
+            return float(np.mean(np.abs((z - pops_at(x)) - mulliken)))
+
+        sigma = self.lobster_sigma
+        scan = []
+        for xv in np.round(np.arange(-0.10, 0.4001, 0.02), 3):
+            n_x = float(pops_at(float(xv)).sum())
+            scan.append({"x": float(xv), "n_electrons": n_x, "delta_n": n_x - target, "mae": mae_at(float(xv))})
+        self.gaussian_opt = {
+            "x": x_opt, "target": target, "n_electrons": float(pops_at(x_opt).sum()),
+            "converged": converged, "slope": slope,
+            "plateau_width": float(xs[b] - xs[a]) if converged else 0.0,
+            "base_shift": shift, "mae": mae_at(x_opt), "mae_zero": mae_at(0.0),
+            "mae_sigma": mae_at(float(sigma)) if sigma else None,
+            "n_electrons_zero": float(pops_at(0.0).sum()),
+            "sigma_lobster": sigma, "scan": scan, "step": d_e,
+        }
+        self.control.gaussian_width = x_opt
+        h.gsw = x_opt
+        h.set_integration_level(shift)
+        if self.coop_header is not None:
+            self.coop_header.gsw = x_opt
+
+    def _use_lobster_sigma(self) -> None:
+        """Fall back to the smearing width of LOBSTER as integration offset."""
+        sigma = self.lobster_sigma if self.lobster_sigma is not None else 0.1
+        self.control.gaussian_width = sigma
+        self.cohp_header.gsw = sigma
+        self.cohp_header.set_integration_level(self.mid_gap["shift"] if self.mid_gap is not None else 0.0)
+
     def read_cohp_coop(self) -> None:
         """Read COHPCAR.lobster (always) and, only if ``self.compute_coop``,
         COOPCAR.lobster/ICOOPLIST.lobster too. COOP is never plotted and is
@@ -1608,6 +2015,16 @@ class SelectLobster:
                 f"rerunning LOBSTER.{color.OFF}"
             )
         self.cohp_data = self.cohp_header.read_data(cohp_path)
+        self.energy_grid_source = "header of COHPCAR.lobster"
+        for name, first_row in (("DOSCAR.lobster", 6), ("DensityOfEnergy.lobster", 6)):
+            try:
+                column = read_energy_column(_find_lobster_file(self.lobster_dir, name),
+                                            self.cohp_header.n_bands, first_row)
+            except (FileNotFoundError, OSError):
+                continue
+            if column is not None and self.cohp_header.use_energy_grid(column):
+                self.energy_grid_source = name
+                break
         self.apply_mid_gap()
         n_pairs = self.cohp_header.n_pairs - 1
         icohp_path = _find_lobster_file(self.lobster_dir, "ICOHPLIST.lobster")
@@ -1638,6 +2055,29 @@ class SelectLobster:
         """
         self.cobi_data = self._read_cobicar()
 
+    def has_doe(self) -> bool:
+        """True if a ``DensityOfEnergy.lobster`` file is present in `lobster_dir`."""
+        try:
+            _find_lobster_file(self.lobster_dir, "DensityOfEnergy.lobster")
+        except (FileNotFoundError, OSError):
+            return False
+        return True
+
+    def read_doe(self) -> None:
+        """Read ``DensityOfEnergy.lobster`` into `doe_data` (None if absent or unusable).
+
+        Needs `read_cohp_coop` to have run first (same energy grid). The
+        band energy, integral of the DOE up to the Fermi level, is in
+        ``doe_data.attrs["band_energy"]``.
+        """
+        try:
+            path = _find_lobster_file(self.lobster_dir, "DensityOfEnergy.lobster")
+        except (FileNotFoundError, OSError):
+            self.doe_data = None
+            return
+        ref = self.cohp_header
+        self.doe_data = read_density_of_energy(path, ref.energies, ref.e_fermi, ref.n_spin)
+
     def _read_cobicar(self) -> np.ndarray | None:
         """COBI of every pair as a function of energy, or None if not usable.
 
@@ -1657,7 +2097,7 @@ class SelectLobster:
             return None
         ref = self.cohp_header
         same = (header.n_pairs, header.n_spin, header.n_bands) == (ref.n_pairs, ref.n_spin, ref.n_bands)
-        if not same or not np.allclose(header.energies, ref.energies):
+        if not same or not np.allclose((header.e_start, header.e_end), (ref.e_start, ref.e_end)):
             return None
         return data
 
@@ -1892,7 +2332,7 @@ class SelectLobster:
         )
         return profiles
 
-    def per_atom_band_center_f(self, k: int, spin: str = "alpha") -> np.ndarray:
+    def per_atom_band_center_f(self, k: int, spin: str = "alpha", region: str = "valence") -> np.ndarray:
         """Each atom's own BandC_F (Fermi-window band center, absolute
         energy) for pDOS set `k`'s orbital selection -- one value per
         atom in the whole structure, not just set `k`'s own fragment.
@@ -1911,6 +2351,10 @@ class SelectLobster:
         PDOSADD set is not supported (it references several specs, each
         possibly with different orbitals, so "the same orbitals" is
         ambiguous) and raises `ValueError`.
+
+        With ``region="conduction"`` the center is that of the empty states,
+        the part of the window above the integration level (NaN for an atom
+        that has no state there).
         """
         spec = self.control.pdos_specs[k - 1]
         if spec.add_refs is not None:
@@ -1923,7 +2367,28 @@ class SelectLobster:
             for orb_idx, orb in enumerate(block.orbitals):
                 if orb in spec.orbitals:
                     dos += block.dos[:, orb_idx, spin_idx]
-            out[i] = _band_metrics(dos, header)["band_center_fermi_window"]
+            bm = _band_metrics(dos, header)
+            out[i] = bm["band_center_conduction" if region == "conduction" else "band_center_fermi_window"]
+        return out
+
+    def per_atom_electrons(self, k: int) -> np.ndarray:
+        """Electrons of the orbitals of pDOS set `k` on each atom, integrated to E_F + the smearing offset.
+
+        Sum of the two spins; the same integration level as the ``Int.(>EF+smearing)`` line of the report.
+        """
+        spec = self.control.pdos_specs[k - 1]
+        if spec.add_refs is not None:
+            raise ValueError(f"PLOTC is not supported on PDOSADD set {k}")
+        header = self.cohp_header
+        n_spin = 1 if header.n_spin == 1 else 2
+        out = np.zeros(self.structure.n_atoms)
+        for i, block in enumerate(self.atom_blocks):
+            for spin_idx in range(n_spin):
+                dos = np.zeros(header.n_bands)
+                for orb_idx, orb in enumerate(block.orbitals):
+                    if orb in spec.orbitals:
+                        dos += block.dos[:, orb_idx, spin_idx]
+                out[i] += _band_metrics(dos, header)["integrated_dos_smearing"]
         return out
 
     # -- charges / magnetic moments -------------------------------------------
@@ -1973,8 +2438,8 @@ class SelectLobster:
                     continue
                 for ispin in range(n_spin):
                     dos_band = block.dos[:, orb_idx, ispin]
-                    no_smear = _trapezoid(dos_band, n_f) * d_e / 2.0
-                    smear = _trapezoid(dos_band, n_fs) * d_e / 2.0
+                    no_smear = _integral_to_energy(dos_band, header, header.int_level)
+                    smear = _integral_to_energy(dos_band, header, header.int_level_smearing)
                     sign = 1.0 if ispin == 0 else -1.0  # magmom = alpha - beta, as VASP
                     pop[kind][0] += no_smear
                     pop[kind][1] += smear
@@ -2054,6 +2519,53 @@ class SelectLobster:
                 row["n_electrons_lobster"] = frag_zeff - frag_mulliken_charge
                 row["charge_lobster"] = frag_mulliken_charge
             rows.append(row)
+        return pd.DataFrame(rows)
+
+    def compute_fragment_bonds(self) -> pd.DataFrame | None:
+        """Bonding between the ``PDOSADD`` fragments, from every pair of COHPCAR.
+
+        Each pair of atoms of the cohpGenerator lines is assigned to the two
+        fragments that hold its atoms (an atom that is in no fragment belongs to
+        ``other``), and -ICOHP (eV, summed over the spins, bonding positive) and
+        ICOBI are summed per couple of fragments. A fragment with itself is its
+        internal bonding. A pair that two cohpGenerator lines select is counted once.
+
+        Returns
+        -------
+        pandas.DataFrame or None
+            Columns ``a``, ``b`` (fragment names, ``a`` before ``b`` in the control
+            file), ``n_pairs``, ``neg_icohp`` and ``icobi`` (NaN without
+            ``ICOBILIST.lobster``); None without ``PDOSADD`` or without pairs.
+        """
+        add_specs = [(k, s) for k, s in enumerate(self.control.pdos_specs, start=1) if s.add_refs is not None]
+        if not add_specs or self.icohp is None:
+            return None
+        owner: dict[int, int] = {}
+        names: list[str] = []
+        for order, (k, spec) in enumerate(add_specs):
+            names.append(spec.legend or f"set {k}")
+            for atom in spec.atom_indices(self.core_surface, self.control.pdos_specs, self.structure.symbols):
+                owner.setdefault(int(atom), order)
+        names.append("other")
+        labels = self.cohp_header.pair_labels
+        seen: set[tuple[int, int, float]] = set()
+        sums: dict[tuple[int, int], list[float]] = {}
+        for p in range(min(len(labels), self.icohp.shape[1])):
+            _, i1, _, i2, dist = labels[p]
+            key = (min(i1, i2), max(i1, i2), round(float(dist), 5))
+            if key in seen:
+                continue
+            seen.add(key)
+            a = owner.get(i1, len(names) - 1)
+            b = owner.get(i2, len(names) - 1)
+            cell = sums.setdefault((min(a, b), max(a, b)), [0.0, 0.0, 0.0])
+            cell[0] += 1
+            cell[1] += float(-self.icohp[:, p].sum())
+            cell[2] += float(self.icobi[:, p].sum()) if self.icobi is not None else float("nan")
+        if not sums:
+            return None
+        rows = [{"a": names[a], "b": names[b], "n_pairs": int(v[0]), "neg_icohp": v[1], "icobi": v[2]}
+                for (a, b), v in sorted(sums.items())]
         return pd.DataFrame(rows)
 
     def compute_mos(
@@ -2163,10 +2675,13 @@ class SelectLobster:
         )
         if self.has_cobicar():
             _, self.timings["read_cobi"] = self._timed_step("Read COBI", self.read_cobi)
+        if self.has_doe():
+            _, self.timings["read_doe"] = self._timed_step("Read DOE", self.read_doe)
         self.cohp_coop_profiles, self.timings["compute_cohp_coop"] = self._timed_step(
             "Calc COHP/COOP", self.compute_cohp_coop_profiles
         )
         _, self.timings["read_dos"] = self._timed_step("Read DOS", self.read_dos)
+        self.optimise_gaussian()
         self.pdos_profiles, self.timings["compute_pdos"] = self._timed_step(
             "Calc pDOS", self.compute_pdos
         )
@@ -2533,6 +3048,37 @@ def format_atomic_population_table(
 CHARGE_ANOMALY_THRESHOLD = 0.05
 
 
+def gaussian_summary_lines(run: "SelectLobster") -> list[str]:
+    """The two Gaussian widths: the one of LOBSTER and the integration offset used here.
+
+    Returns
+    -------
+    list of str
+        Plain-text lines (no colours), also used in the window.
+    """
+    sigma = getattr(run, "lobster_sigma", None)
+    x = run.control.gaussian_width
+    s_l = f"{sigma:g} eV" if sigma is not None else "not found (tetrahedron?)"
+    mode = {"auto": "optimised", "lobster": "from LOBSTER", "value": "from the input"}[run.gaussian_mode]
+    lines = [f"Gaussian smearing of LOBSTER:       sigma = {s_l}",
+             f"Integration offset of selectLOBSTER: GAUSSIAN = {x:+.3f} eV ({mode})"]
+    g = run.gaussian_opt
+    if g is not None and "failed" in g:
+        lines.append(g["failed"])
+    elif g is not None:
+        base = "the middle of the gap" if g["base_shift"] else "E_F"
+        how = (f"plateau of {g['plateau_width']:.2f} eV, middle taken" if g["plateau_width"] > 0.05
+               else f"slope {g['slope']:.1f} e/eV")
+        lines.append(f"  N = {g['n_electrons']:.3f} e at {base} {x:+.3f} eV, target {g['target']:.0f} e ({how})")
+        if not g["converged"]:
+            lines.append("  Warning: the number of electrons is not reached within -0.3 to +0.5 eV.")
+        if g["mae"] is not None:
+            tail = f", {g['mae_sigma']:.4f} e at sigma" if g["mae_sigma"] is not None else ""
+            lines.append(f"  MAE of the charges vs LOBSTER (Mulliken): {g['mae']:.4f} e here, "
+                         f"{g['mae_zero']:.4f} e at offset 0{tail}")
+    return lines
+
+
 def charge_anomaly_lines(
     run: "SelectLobster", threshold: float = CHARGE_ANOMALY_THRESHOLD
 ) -> list[str]:
@@ -2574,6 +3120,9 @@ def charge_anomaly_lines(
     if user_value_differs:
         tail = (f"GAUSSIAN ({sigma:g} eV) in the selectlobster input differs from the smearing of "
                 f"LOBSTER ({sigma_lobster:g} eV): remove the directive to use the value of LOBSTER.")
+    elif run.gaussian_mode == "auto":
+        tail = (f"GAUSSIAN was optimised ({sigma:+.3f} eV) from the electron count; the remaining "
+                "difference is probably a spilling or projection effect, not the integration limit.")
     elif run.gaussian_from_input:
         tail = (f"GAUSSIAN ({sigma:g} eV) matches the smearing of LOBSTER, so the charges are expected "
                 "to agree: try another value of GAUSSIAN in the selectlobster input.")
@@ -3089,6 +3638,8 @@ def atom_descriptor_table(run: "SelectLobster") -> pd.DataFrame:
 
     table["d_center / eV"] = np.nan
     table["d_electrons"] = np.nan
+    table["d_center_cond / eV"] = np.nan
+    table["d_center_full / eV"] = np.nan
     header = run.cohp_header
     for i, block in enumerate(run.atom_blocks):
         if run.structure.symbols[i].capitalize() not in TRANSITION_METALS:
@@ -3101,6 +3652,8 @@ def atom_descriptor_table(run: "SelectLobster") -> pd.DataFrame:
         total = _band_metrics(dos.sum(axis=1), header)
         table.loc[i + 1, "d_center / eV"] = total["band_center_fermi_window"] - header.e_fermi
         table.loc[i + 1, "d_electrons"] = total["integrated_dos_fermi"]
+        table.loc[i + 1, "d_center_cond / eV"] = total["band_center_conduction"] - header.e_fermi
+        table.loc[i + 1, "d_center_full / eV"] = total["band_center"] - header.e_fermi
     return table
 
 
@@ -3231,7 +3784,7 @@ def format_convergence_report(run: "SelectLobster", max_step_over_sigma: float =
     h = run.cohp_header
     sigma_in = run.control.gaussian_width
     sigma_lobster = read_lobster_smearing(run.lobster_dir)
-    sigma = sigma_lobster if sigma_lobster is not None else sigma_in
+    sigma = sigma_lobster if sigma_lobster is not None else max(sigma_in, 0.01)
     ratio = h.delta_e / sigma if sigma > 0 else float("inf")
     lines = _banner("Numerical convergence of the energy grid")
     lines.append(f"Energy window: {h.e_start - h.e_fermi:9.3f} to {h.e_end - h.e_fermi:7.3f} eV"
@@ -3244,7 +3797,7 @@ def format_convergence_report(run: "SelectLobster", max_step_over_sigma: float =
     if ratio > max_step_over_sigma:
         notes.append(f"step / width > {max_step_over_sigma:.2f}: profiles are coarsely "
                      f"sampled; use COHPSteps so the step is <= {sigma * max_step_over_sigma:.4f} eV.")
-    if sigma_lobster is not None and abs(sigma_lobster - sigma_in) > 1e-9:
+    if run.gaussian_mode == "value" and sigma_lobster is not None and abs(sigma_lobster - sigma_in) > 1e-9:
         notes.append(f"LOBSTER smearing ({sigma_lobster:g} eV) differs from GAUSSIAN "
                      f"({sigma_in:g} eV) in selectLOBSTER.in: set 'gaussianSmearingWidth' "
                      f"in the lobsterin and the same GAUSSIAN value here.")
@@ -3313,6 +3866,18 @@ def format_fragment_table(frag: pd.DataFrame, show_wo_smearing: bool = False) ->
         if has_lob:
             parts.append(f"LOBSTER: Ne {r['n_electrons_lobster']:7.2f} Q {r['charge_lobster']:5.2f}")
         lines.append("    " + " | ".join(parts))
+    return "\n".join(lines)
+
+
+def format_fragment_bond_table(bonds: pd.DataFrame) -> str:
+    """Format `SelectLobster.fragment_bonds`: one line per couple of fragments."""
+    width = REPORT_WIDTH
+    lines = ["-" * width, "Bonding between fragments (pairs of the cohpGenerator lines)".center(width), "-" * width,
+             f"{'fragments':<44}{'pairs':>7}{'-ICOHP / eV':>14}{'ICOBI':>10}"]
+    for _, r in bonds.iterrows():
+        name = r["a"] if r["a"] == r["b"] else f"{r['a']} - {r['b']}"
+        label = f"{name} (intra)" if r["a"] == r["b"] else f"{name} (inter)"
+        lines.append(f"{label:<44}{int(r['n_pairs']):>7}{r['neg_icohp']:>14.3f}{r['icobi']:>10.3f}")
     return "\n".join(lines)
 
 
@@ -3386,20 +3951,34 @@ _JMOL_COLOR_GRADIENT = (
 )
 
 
-def _jmol_section(title: str, data_file: str, lo: float, hi: float) -> list[str]:
+#: Jmol color gradient of the ICOHP script (ColorBrewer BuGn, very pale -> dark green, 15 steps): a weak
+#: bond is nearly white, a strong one is dark. Red and blue are kept for the charges.
+_JMOL_ICOHP_GRADIENT = (
+    'color "colorcohp = [xF0F9FB] [xE6F5F9] [xD9F1F0] [xCCECE6] [xAFE1D5] '
+    "[x94D6C5] [x77C9B0] [x5EBE9B] [x4BB382] [x38A367] "
+    '[x28914D] [x16803C] [x026F2E] [x005A24] [x00441B]";'
+)
+
+
+def _jmol_section(title: str, data_file: str, lo: float, hi: float, icohp: bool = False,
+                  decimals: int = 2, bold: bool = True, label_color: str | None = None) -> list[str]:
     """One Jmol recall block: a title, underline, color gradient, the
     ``load()``/``color atoms`` command (with its ``RANGE``), and the label
     offset -- same four-line shape for both Mulliken charges and band
-    centers.
+    centers. With ``icohp=True`` the pale-to-dark-green gradient and black labels
+    of the ICOHP script are used instead of the blue-white-red ones. `decimals` is the number of
+    decimals of the labels, `bold` writes them in bold and `label_color` overrides their color.
     """
+    gradient, name, label = ((_JMOL_ICOHP_GRADIENT, "colorcohp", "black") if icohp
+                             else (_JMOL_COLOR_GRADIENT, "colorcharge", "black"))
     return [
         f" {title}",
         f" {'-' * len(title)}",
         "",
-        f" {_JMOL_COLOR_GRADIENT}",
+        f" {gradient}",
         f' {{*}}.partialCharge = load("{data_file}") ; color atoms property '
-        f'partialcharge "colorcharge" RANGE {lo:.2f} {hi:.2f} ; label %3.2P;',
-        " color label yellow ; font label 24 ; set labeloffset 7 0;",
+        f'partialcharge "{name}" RANGE {lo:.2f} {hi:.2f} ; label %3.{decimals}P;',
+        f" color label {label_color or label} ; font label 24{' SansSerif Bold' if bold else ''} ; set labeloffset 7 0 ; background white;",
     ]
 
 
@@ -3471,7 +4050,79 @@ def jmol_coupling_lines(run: "SelectLobster") -> list[str]:
             + f" ({len(atoms)} atom{'s' if len(atoms) != 1 else ''})", f"bc{k:03d}F-EF.dat",
             float(fragment_values.min()), float(fragment_values.max()),
         )
+    for item in jmol_script_items(run):
+        if item["key"] in ("oxidation_score", "valence"):
+            lines.append("")
+            ox = item["key"] == "oxidation_score"
+            lines += _jmol_section(item["title"], item["data_file"], item["lo"], item["hi"],
+                                   decimals=1 if ox else 2, bold=ox, label_color="black" if ox else None)
+        elif item.get("kind") == "bonds":
+            lines.append("")
+            lines += _jmol_section("ICOHP of the atoms (sum over their bonds)",
+                                   item["data_file"], item["lo"], item["hi"], icohp=True)
+            lines.append(f" One color per bond too: see jmol_{item['key']}.spt ({len(item['bonds'])} bonds)")
     return lines
+
+
+_GRADIENT_HEX = re.findall(r"\[x([0-9A-Fa-f]{6})\]", _JMOL_COLOR_GRADIENT)
+_ICOHP_GRADIENT_HEX = re.findall(r"\[x([0-9A-Fa-f]{6})\]", _JMOL_ICOHP_GRADIENT)
+
+
+def _gradient_hex(value: float, lo: float, hi: float, icohp: bool = False) -> str:
+    """Color of the Jmol gradient ``colorcharge`` for `value` in ``[lo, hi]``.
+
+    Same mapping as ``color atoms property ... RANGE lo hi``: `lo` gives the
+    first color (blue), `hi` the last one (red); values outside are clipped.
+    """
+    t = 0.5 if hi == lo else (value - lo) / (hi - lo)
+    colors = _ICOHP_GRADIENT_HEX if icohp else _GRADIENT_HEX
+    return colors[int(round(min(max(t, 0.0), 1.0) * (len(colors) - 1)))]
+
+
+def _jmol_atom_arrays(run: "SelectLobster") -> dict[str, np.ndarray]:
+    """Per-atom descriptors shown by the Jmol scripts (empty when unavailable).
+
+    Keys ``oxidation_score``, ``valence`` and ``icohp_sum`` (the sum of the
+    -ICOHP of the contacts of each atom, in eV); a key is absent when its
+    file is missing or its values are not all finite.
+    """
+    try:
+        table = atom_descriptor_table(run)
+    except Exception:
+        return {}
+    out: dict[str, np.ndarray] = {}
+    for key, column in (("oxidation_score", "oxidation_score"), ("valence", "valence"),
+                        ("icohp_sum", "-icohp_sum / eV")):
+        values = table[column].to_numpy(dtype=float)
+        if len(values) and np.all(np.isfinite(values)):
+            out[key] = values
+    return out
+
+
+def _icohp_bond_list(run: "SelectLobster") -> tuple[list[tuple[int, int, float]], int]:
+    """Bonds of ``ICOHPLIST.lobster`` for the Jmol bond script.
+
+    Returns
+    -------
+    bonds : list of (int, int, float)
+        Atom numbers (from 1) and -ICOHP / eV of each pair that lies inside the
+        cell (the distance of the structure matches the listed one).
+    n_skipped : int
+        Number of pairs left out because they go through a periodic boundary.
+    """
+    try:
+        pairs = read_icohplist_pairs(
+            _find_lobster_file(run.lobster_dir, "ICOHPLIST.lobster"), run.cohp_header.n_spin)
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        return [], 0
+    xyz = np.asarray(run.structure.xyz, dtype=float)
+    bonds, skipped = [], 0
+    for a, b, d, icohp in pairs.itertuples(index=False):
+        if a == b or max(a, b) > len(xyz) or abs(np.linalg.norm(xyz[a - 1] - xyz[b - 1]) - d) > 0.1:
+            skipped += 1
+            continue
+        bonds.append((int(a), int(b), float(-icohp)))
+    return bonds, skipped
 
 
 def jmol_script_items(run: "SelectLobster") -> list[dict]:
@@ -3510,7 +4161,50 @@ def jmol_script_items(run: "SelectLobster") -> list[dict]:
         items.append({"key": f"bandcenter_set{k}",
                       "title": f"Band centers, set {k}" + (f": {what}" if what else "") + f" ({len(atoms)} atom{'s' if len(atoms) != 1 else ''})",
                       "data_file": f"bc{k:03d}F-EF.dat", "lo": float(values.min()), "hi": float(values.max())})
+    arrays = _jmol_atom_arrays(run)
+    for key, title, data_file in (
+        ("oxidation_score", "Oxidation scores", "OXSCORE.dat"),
+        ("valence", "Valences (sum of the bond orders)", "VALENCE.dat"),
+    ):
+        if key in arrays:
+            bound = float(np.ceil(np.abs(arrays[key]).max() * 10) / 10) or 1.0
+            lo, hi = (bound, -bound) if key == "oxidation_score" else (float(arrays[key].min()), float(arrays[key].max()))
+            items.append({"key": key, "title": title, "data_file": data_file, "lo": lo, "hi": hi})
+    bonds, skipped = _icohp_bond_list(run)
+    if bonds and "icohp_sum" in arrays:
+        values = [v for _, _, v in bonds]
+        items.append({
+            "key": "icohp_bonds", "kind": "bonds",
+            "title": "ICOHP of the bonds (one color per bond) and of the atoms (sum over their bonds)",
+            "data_file": "ICOHPATOMS.dat",
+            "lo": float(arrays["icohp_sum"].min()), "hi": float(arrays["icohp_sum"].max()),
+            "bonds": bonds, "bond_lo": float(min(values)), "bond_hi": float(max(values)),
+            "skipped": skipped})
     return items
+
+
+def _jmol_bond_lines(item: dict) -> list[str]:
+    """Jmol commands that draw and color the bonds of the ``icohp_bonds`` item.
+
+    The bonds of Jmol are replaced by the pairs of ``ICOHPLIST.lobster``.
+    ``set bondmode AND`` makes ``color bonds`` act only on the bonds whose two
+    atoms are selected, so each pair is selected and colored on its own.
+    """
+    lines = [
+        "# bonds: -ICOHP / eV, %.2f (pale) to %.2f (dark green), atoms: sum over their bonds" % (
+            item["bond_lo"], item["bond_hi"]),
+        "background white; connect delete; set bondmode AND; wireframe 0.15; spacefill 23%;",
+        'set echo top left; font echo 16; color echo black; echo "bonds: -ICOHP / eV, %.2f (pale) to %.2f (dark green)'
+        ' / atoms: sum over their bonds";' % (item["bond_lo"], item["bond_hi"]),
+    ]
+    if item.get("skipped"):
+        lines.append("# %d pair(s) through a periodic boundary are not drawn" % item["skipped"])
+    for a, b, value in item["bonds"]:
+        color = _gradient_hex(value, item["bond_lo"], item["bond_hi"], icohp=True)
+        lines.append("connect {atomno=%d} {atomno=%d} single; select atomno=%d,atomno=%d; "
+                     "color bonds [x%s];" % (a, b, a, b, color))
+    lines.append("select all;")
+    return lines
 
 
 def write_jmol_script_files(run: "SelectLobster", output_dir: Path) -> list[dict]:
@@ -3533,10 +4227,16 @@ def write_jmol_script_files(run: "SelectLobster", output_dir: Path) -> list[dict
                      Path(run._structure_file).name)
     items = jmol_script_items(run)
     for item in items:
-        lines = [f'load "{structure}";']
-        lines += [t.strip() for t in _jmol_section(item["title"], item["data_file"], item["lo"], item["hi"])
+        shown = _titled_xyz(output_dir, structure, item["key"], item["title"]) if structure.endswith(".xyz") else structure
+        lines = [f'load "{shown}";']
+        ox = item["key"] == "oxidation_score"   # oxidation scores: one decimal, bold, black
+        lines += [t.strip() for t in _jmol_section(item["title"], item["data_file"], item["lo"], item["hi"],
+                                                    icohp=item.get("kind") == "bonds",
+                                                    decimals=1 if ox else 2, bold=ox, label_color="black" if ox else None)
                   if t.strip() and not t.strip().startswith("-")]
         lines[1] = "# " + lines[1]
+        if item.get("kind") == "bonds":
+            lines += _jmol_bond_lines(item)
         item["file"] = f"jmol_{item['key']}.spt"
         item["text"] = "\n".join(lines) + "\n"
         (output_dir / item["file"]).write_text(item["text"])
@@ -3570,6 +4270,12 @@ def write_jmol_data_files(run: "SelectLobster", output_dir: Path) -> None:
                 "\n".join(f"{c:.6f}" for c in by_atom[column]) + "\n"
             )
 
+    for key, file_name in (("oxidation_score", "OXSCORE.dat"), ("valence", "VALENCE.dat"),
+                           ("icohp_sum", "ICOHPATOMS.dat")):
+        values = _jmol_atom_arrays(run).get(key)
+        if values is not None:
+            (output_dir / file_name).write_text("\n".join(f"{v:.6f}" for v in values) + "\n")
+
     for k in _plotc_keys(run):
         spec = run.control.pdos_specs[k - 1]
         atoms = spec.atom_indices(
@@ -3596,6 +4302,164 @@ _MPL_DEFAULT_COLOR_CYCLE = [
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
     "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
 ]
+
+
+# Colours of the elements for the pDOS sets (``PDOSCOLORS`` directive). Jmol: the CPK table of Jmol
+# (org.jmol.c.PAL.argbsCpk, elements 1 to 109); RasMol: the table of RasMol as listed in Jmol
+# (PAL.argbsCpkRasmol, strong colours, light grey carbon). Avogadro: the table of Avogadro 2 (avogadrolibs,
+# elementdata.h), which is the Jmol one with a few changes for contrast (H, C, N, F).
+_PALETTE_JMOL = (
+    "H ffffff He d9ffff Li cc80ff Be c2ff00 B ffb5b5 C 909090 N 3050f8 O ff0d0d F 90e050 Ne "
+    "b3e3f5 Na ab5cf2 Mg 8aff00 Al bfa6a6 Si f0c8a0 P ff8000 S ffff30 Cl 1ff01f Ar 80d1e3 K "
+    "8f40d4 Ca 3dff00 Sc e6e6e6 Ti bfc2c7 V a6a6ab Cr 8a99c7 Mn 9c7ac7 Fe e06633 Co f090a0 Ni "
+    "50d050 Cu c88033 Zn 7d80b0 Ga c28f8f Ge 668f8f As bd80e3 Se ffa100 Br a62929 Kr 5cb8d1 Rb "
+    "702eb0 Sr 00ff00 Y 94ffff Zr 94e0e0 Nb 73c2c9 Mo 54b5b5 Tc 3b9e9e Ru 248f8f Rh 0a7d8c Pd "
+    "006985 Ag c0c0c0 Cd ffd98f In a67573 Sn 668080 Sb 9e63b5 Te d47a00 I 940094 Xe 429eb0 Cs "
+    "57178f Ba 00c900 La 70d4ff Ce ffffc7 Pr d9ffc7 Nd c7ffc7 Pm a3ffc7 Sm 8fffc7 Eu 61ffc7 Gd "
+    "45ffc7 Tb 30ffc7 Dy 1fffc7 Ho 00ff9c Er 00e675 Tm 00d452 Yb 00bf38 Lu 00ab24 Hf 4dc2ff Ta "
+    "4da6ff W 2194d6 Re 267dab Os 266696 Ir 175487 Pt d0d0e0 Au ffd123 Hg b8b8d0 Tl a6544d Pb "
+    "575961 Bi 9e4fb5 Po ab5c00 At 754f45 Rn 428296 Fr 420066 Ra 007d00 Ac 70abfa Th 00baff Pa "
+    "00a1ff U 008fff Np 0080ff Pu 006bff Am 545cf2 Cm 785ce3 Bk 8a4fe3 Cf a136d4 Es b31fd4 Fm "
+    "b31fba Md b30da6 No bd0d87 Lr c70066 Rf cc0059 Db d1004f Sg d90045 Bh e00038 Hs e6002e Mt "
+    "eb0026"
+)
+_PALETTE_RASMOL = (
+    "H ffffff He ffc0cb Li b22222 B 00ff00 C c8c8c8 N 8f8fff O f00000 F daa520 Na 0000ff Mg "
+    "228b22 Al 808090 Si daa520 P ffa500 S ffc832 Cl 00ff00 Ca 808090 Ti 808090 Cr 808090 Mn "
+    "808090 Fe ffa500 Ni a52a2a Cu a52a2a Zn a52a2a Br a52a2a Ag 808090 I a020f0 Ba ffa500 Au "
+    "daa520"
+)
+_PALETTE_AVOGADRO = (
+    "H f0f0f0 He d9ffff Li cc80ff Be c2ff00 B ffb5b5 C 7f7f7f N 3050ff O ff0d0d F b2ffff Ne "
+    "b2e3f5 Na ab5bf2 Mg 8aff00 Al bfa6a6 Si f0c8a0 P ff8000 S ffff30 Cl 1ff01f Ar 80d1e3 K "
+    "8f40d4 Ca 3dff00 Sc e6e6e6 Ti bfc2c7 V a6a6ab Cr 8a99c7 Mn 9c7ac7 Fe e06633 Co f090a0 Ni "
+    "50d050 Cu c88033 Zn 7d80b0 Ga c28f8f Ge 668f8f As bd80e3 Se ffa100 Br a62929 Kr 5cb8d1 Rb "
+    "702eb0 Sr 00ff00 Y 94ffff Zr 94e0e0 Nb 73c2c9 Mo 54b5b5 Tc 3b9e9e Ru 248f8f Rh 0a7d8c Pd "
+    "006985 Ag c0c0c0 Cd ffd98f In a67573 Sn 668080 Sb 9e63b5 Te d37a00 I 940094 Xe 429eb0 Cs "
+    "57178f Ba 00c900 La 70d4ff Ce ffffc7 Pr d9ffc7 Nd c7ffc7 Pm a3ffc7 Sm 8fffc7 Eu 61ffc7 Gd "
+    "45ffc7 Tb 30ffc7 Dy 1fffc7 Ho 00ff9c Er 00e675 Tm 00d452 Yb 00bf38 Lu 00ab24 Hf 4dc2ff Ta "
+    "4da6ff W 2194d6 Re 266696 Os 266696 Ir 175487 Pt d0d0e0 Au ffd123 Hg b8c2d0 Tl a6544d Pb "
+    "575961 Bi 9e4fb5 Po ab5c00 At 754f45 Rn 428296 Fr 420066 Ra 007c00 Ac 70aaf9 Th 00baff Pa "
+    "00a0ff U 008eff Np 007fff Pu 006bff Am 545bf2 Cm 775be2 Bk 894fe2 Cf a035d3 Es b21ed3 Fm "
+    "b21eba Md b20ca5 No bc0c87 Lr c60066 Rf cc0059 Db d1004f Sg d80044 Bh e00038 Hs e5002d Mt "
+    "e80026 Ds ea0023 Rg ed0021 Cn ef001e Nh f2001c Fl f40019 Mc f70016 Lv f90014 Ts fc0011 Og "
+    "ff000f"
+)
+
+
+def _parse_palette(text: str) -> dict[str, str]:
+    """Dictionary element -> hex colour (without ``#``) of a palette written as ``"H ffffff He d9ffff ..."``."""
+    words = text.split()
+    return {words[i]: "#" + words[i + 1] for i in range(0, len(words), 2)}
+
+
+ELEMENT_PALETTES: dict[str, dict[str, str]] = {
+    "jmol": _parse_palette(_PALETTE_JMOL),
+    "avogadro": _parse_palette(_PALETTE_AVOGADRO),
+    "rasmol": _parse_palette(_PALETTE_RASMOL),
+}
+
+
+def _luminance(hex_color: str) -> float:
+    """Relative luminance (0 to 1) of ``#rrggbb``."""
+    r, g, b = (int(hex_color[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _mix(hex_color: str, other: tuple[int, int, int], fraction: float) -> str:
+    """``hex_color`` mixed with the colour `other` (``fraction`` of it)."""
+    rgb = [int(hex_color[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{int(round(c + (o - c) * fraction)):02x}" for c, o in zip(rgb, other))
+
+
+def _lab(hex_color: str) -> tuple[float, float, float]:
+    """CIELAB coordinates (D65) of ``#rrggbb``."""
+    rgb = [int(hex_color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    x = (0.4124 * lin[0] + 0.3576 * lin[1] + 0.1805 * lin[2]) / 0.95047
+    y = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    z = (0.0193 * lin[0] + 0.1192 * lin[1] + 0.9505 * lin[2]) / 1.08883
+
+    def f(v: float) -> float:
+        return v ** (1 / 3) if v > 0.008856 else 7.787 * v + 16 / 116
+
+    fx, fy, fz = f(x), f(y), f(z)
+    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+
+
+def color_distance(a: str, b: str) -> float:
+    """Perceptual distance (CIE76 delta E) between two ``#rrggbb`` colours; about 20 is easy to tell apart."""
+    return math.dist(_lab(a), _lab(b))
+
+
+def _turn_hue(hex_color: str, degrees: float, saturation: float | None = None) -> str:
+    """`hex_color` with its hue turned by `degrees` (and, for a grey, a given saturation)."""
+    import colorsys
+    r, g, b = (int(hex_color[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if saturation is not None and s < 0.1:
+        s = saturation
+    r, g, b = colorsys.hls_to_rgb((h + degrees / 360.0) % 1.0, l, s)
+    return "#" + "".join(f"{int(round(c * 255)):02x}" for c in (r, g, b))
+
+
+def element_color_candidates(base: str) -> list[str]:
+    """Colours to try, in order, for the pDOS sets of one element.
+
+    The first is the colour of the element (made darker if it is too pale to be seen on a white
+    page, as H in the Jmol table); then a darker and a lighter shade of it, then turns of its hue
+    (a grey gets a tint to have a hue to turn), each with its darker and lighter shades.
+    """
+    first = base
+    while _luminance(first) > 0.72:
+        first = _mix(first, (0, 0, 0), 0.15)
+
+    def shades(color: str) -> list[str]:
+        light = _mix(color, (255, 255, 255), 0.45)
+        if _luminance(light) > 0.85:
+            light = _mix(color, (0, 0, 0), 0.60)
+        return [color, _mix(color, (0, 0, 0), 0.40), light]
+
+    out = shades(first)
+    for degrees in (40, -40, 80, -80, 120, -120):
+        out += shades(_turn_hue(first, degrees, saturation=0.45))
+    return out
+
+
+def distinct_set_colors(bases: list[str], taken: list[str] | None = None, min_distance: float = 20.0) -> list[str]:
+    """Pick one colour per pDOS set, each one easy to tell from all the others.
+
+    `bases` holds the colour of the element of each set, in the order of the sets, `taken` the colours that
+    are already used (those the user chose). For each set the candidates of `element_color_candidates` are
+    tried in order and the first one that is at least `min_distance` (delta E in CIELAB) from every colour
+    already used is kept; when none is, the candidate that is the farthest from the others is. The sets of
+    one element so keep its colour and then take shades and turns of it, and an element whose colour is
+    close to that of another one (C and H are both grey) is told apart too.
+    """
+    used = list(taken or [])
+    chosen: list[str] = []
+    for base in bases:
+        candidates = element_color_candidates(base)
+        best, best_gap = candidates[0], -1.0
+        for color in candidates:
+            gap = min((color_distance(color, u) for u in used), default=1e9)
+            if gap >= min_distance:
+                best = color
+                break
+            if gap > best_gap:
+                best, best_gap = color, gap
+        chosen.append(best)
+        used.append(best)
+    return chosen
+
+
+def element_set_color(base: str, n: int) -> str:
+    """Colour of the `n`-th (0-based) pDOS set of the same element, ignoring the other elements.
+
+    The first set has the colour of the element (darker if it is too pale to be seen on a white page);
+    `distinct_set_colors` is what `SelectLobster.apply_pdos_palette` uses to keep all the sets apart.
+    """
+    return distinct_set_colors([base] * (n + 1))[n]
 
 
 def resolve_pdos_color(color: str | None, index: int) -> str:
@@ -3849,6 +4713,95 @@ def plot_all_cohp(
     return fig
 
 
+def _align_zero(ax_ref, ax_twin) -> None:
+    """Give `ax_twin` horizontal limits whose zero falls where the zero of `ax_ref` falls.
+
+    The twin keeps the data it already shows and only gets a common scale factor, so that
+    the zero lines of the two scales coincide. Nothing is done if `ax_ref` does not have
+    both signs.
+    """
+    a, b = ax_ref.get_xlim()
+    c, d = ax_twin.get_xlim()
+    if not (a < 0.0 < b):
+        return
+    k = max(c / a if c < 0.0 else 0.0, d / b if d > 0.0 else 0.0)
+    if k > 0.0:
+        ax_twin.set_xlim(k * a, k * b)
+
+
+def total_cohp_profile(run: "SelectLobster") -> pd.DataFrame | None:
+    """-COHP summed over every pair listed in ``COHPCAR.lobster``, and its running integral.
+
+    The pairs are the ones of the ``cohpGenerator`` lines of the ``lobsterin``, each counted
+    once, and the two spin channels are added. The total is therefore the interatomic part of
+    the band energy for these pairs only, not for all the pairs of the cell.
+
+    Returns
+    -------
+    pandas.DataFrame or None
+        Columns ``energy``, ``cohp`` (-COHP, positive for a bonding level) and ``icohp``
+        (-ICOHP, its integral from the bottom of the window, written by LOBSTER). ``attrs["icohp_fermi"]``
+        is the ICOHP at the Fermi level (eV, negative for a bonding total). None if the
+        COHP data are not available.
+    """
+    data = getattr(run, "cohp_data", None)
+    if data is None or data.shape[2] < 2:
+        return None
+    header = run.cohp_header
+    cohp = data[:, :, 1:, 0].sum(axis=(1, 2))   # LOBSTER writes COHP: negative for a bonding level
+    icohp = data[:, :, 1:, 1].sum(axis=(1, 2))
+    df = pd.DataFrame({"energy": header.energies, "cohp": -cohp, "icohp": -icohp})
+    df.attrs["icohp_fermi"] = float(np.interp(header.e_fermi, header.energies, icohp))
+    return df
+
+
+def _draw_doe_panel(ax, run: "SelectLobster") -> list:
+    """Fill the narrow DOE panel `ax`: total -COHP and -DOE, each with its integral.
+
+    The energy axis is shared with the other panels. Three horizontal scales are used, since
+    the DOE holds the on-site terms too and is 30 to 50 times larger than the COHP, and its
+    integral, which starts at the bottom of the window, is much larger than the curve inside
+    the window: the bottom scale belongs to the total -COHP of the listed pairs and its integral
+    (black, the integral dashed), the first scale above to -DOE and the second one to -integral
+    of DOE (blue, as in Kuepers et al.). Their zeros coincide. The legend gives ICOHP and the
+    band energy, the integrals at the Fermi level.
+
+    Returns
+    -------
+    list of Axes
+        The two twin axes that carry the scales of the DOE, whose limits are to be aligned with `ax`.
+    """
+    doe = run.doe_data
+    energy = doe["energy"].to_numpy()
+    blue = "tab:blue"
+    lines = []
+    total = total_cohp_profile(run)
+    if total is not None:
+        lines.append(ax.plot(total["cohp"].to_numpy(), total["energy"].to_numpy(), color="black", lw=1.0,
+                             label="-COHP")[0])
+        lines.append(ax.plot(total["icohp"].to_numpy(), total["energy"].to_numpy(), color="black", lw=1.0,
+                             linestyle="--", label=f"-ICOHP\nICOHP = {total.attrs['icohp_fermi']:.1f} eV")[0])
+        ax.set_xlabel("-COHP, -ICOHP / eV")
+    ax.axvline(0, color="0.3", lw=0.6)
+    top = ax.twiny()
+    lines.append(top.plot(-doe["doe"].to_numpy(), energy, color=blue, lw=1.0, label="-DOE")[0])
+    top.set_xlabel("-DOE / eV.eV$^{-1}$", color=blue)
+    top.tick_params(axis="x", colors=blue)
+    top.spines["top"].set_color(blue)
+    top2 = ax.twiny()
+    top2.spines["top"].set_position(("outward", 42))
+    for side in ("left", "right", "bottom"):
+        top2.spines[side].set_visible(False)
+    lines.append(top2.plot(-doe["idoe"].to_numpy(), energy, color=blue, lw=1.2, linestyle="--",
+                           label=f"-$\\int$DOE dE\n$E_{{band}}$ = {doe.attrs['band_energy']:.1f} eV")[0])
+    top2.set_xlabel("-$\\int$DOE dE / eV", color=blue)
+    top2.tick_params(axis="x", colors=blue)
+    top2.spines["top"].set_color(blue)
+    top2.legend(lines, [h.get_label() for h in lines], fontsize=6.5, loc="center left",
+                bbox_to_anchor=(0.0, 0.3), frameon=True, framealpha=0.85, edgecolor="none")
+    return [top, top2]
+
+
 def plot_pdos_cohp_html(
     run: "SelectLobster",
     pdos_keys: list[int | str] | None = None,
@@ -3946,6 +4899,25 @@ def plot_pdos_cohp_html(
     return fig
 
 
+#: Fraction of the fill opacity that is kept above the Fermi level (empty states) in the figures.
+ABOVE_FERMI_ALPHA = 0.35
+
+
+def _fill_fermi_aware(ax, energy, values, color, alpha: float, e_fermi: float,
+                      factor: float = ABOVE_FERMI_ALPHA) -> None:
+    """Fill between the axis and a curve, fainter above the Fermi level.
+
+    The part of the curve above `e_fermi` is filled with the opacity `alpha` times
+    `factor`, so that the empty states recede with respect to the occupied ones.
+    The fill above is drawn first: the legend tagging of the window hides the
+    curve with the fill that comes just before it.
+    """
+    y = np.asarray(energy, dtype=float)
+    x = np.asarray(values, dtype=float)
+    ax.fill_betweenx(y, 0, x, where=y > e_fermi, interpolate=True, color=color, alpha=alpha * factor, linewidth=0)
+    ax.fill_betweenx(y, 0, x, where=y <= e_fermi, interpolate=True, color=color, alpha=alpha, linewidth=0)
+
+
 def _fit_x_to_window(ax, y_lo: float, y_hi: float, margin: float = 0.05) -> None:
     """Set the horizontal limits of `ax` from the curves inside the energy window.
 
@@ -3980,6 +4952,7 @@ def plot_pdos_cohp_figure(
     figsize: tuple[float, float] | None = None,
     width_ratios: tuple[float, float] = (1.3, 1.0),
     show_cobi: bool = True,
+    show_doe: bool = True,
 ):
     """Static matplotlib figure: one combined pDOS panel, optionally next to a COHP panel.
 
@@ -4033,6 +5006,13 @@ def plot_pdos_cohp_figure(
         Draw the COBI of the same sets in a panel to the right of the COHP
         one, with the same colors, when `cohp_keys` is given and the run
         has a ``COBICAR.lobster`` (``run.cobi_data``).
+    show_doe : bool, default True
+        Add a narrow fourth panel to the right of the pDOS one, when `cohp_keys` is given and the
+        run has a ``DensityOfEnergy.lobster`` (``run.doe_data``). It shows the total -COHP of the
+        pairs listed in ``COHPCAR.lobster`` and ``-DOE`` (Kuepers et al., Angew. Chem. Int. Ed.
+        2017, 56, 10204), each with its integral, on two scales whose zeros coincide. The legend
+        gives -ICOHP and the band energy at the Fermi level. The twin axes of the second scale
+        are ``fig.axes[-2:]`` and the panel is ``fig.axes[-3]``; the returned tuple is unchanged.
 
     Returns
     -------
@@ -4067,21 +5047,28 @@ def plot_pdos_cohp_figure(
     envelope = np.maximum.reduce([np.abs(c) for c in curves.values()]) if curves else np.zeros_like(total_curve)
 
     with_cobi = bool(cohp_keys) and show_cobi and run.cobi_data is not None
-    ax_cobi = None
-    if with_cobi:
-        fig, (ax_cohp, ax_cobi, ax_pdos) = plt.subplots(
-            1, 3, sharey=True, figsize=figsize or (12.0, 7.0), layout="constrained",
-            gridspec_kw={"width_ratios": (width_ratios[0], width_ratios[0], width_ratios[1]),
-                         "wspace": 0.04},
+    with_doe = bool(cohp_keys) and show_doe and getattr(run, "doe_data", None) is not None
+    ax_cobi = ax_doe = None
+    if cohp_keys:
+        ratios = [width_ratios[0]] + ([width_ratios[0]] if with_cobi else []) + [width_ratios[1]]
+        if with_doe:
+            ratios.append(0.7 * width_ratios[1])
+        default_width = 9.0 + (3.0 if with_cobi else 0.0) + (2.2 if with_doe else 0.0)
+        fig, axs = plt.subplots(
+            1, len(ratios), sharey=True, figsize=figsize or (default_width, 7.0), layout="constrained",
+            gridspec_kw={"width_ratios": tuple(ratios), "wspace": 0.04},
         )
-    elif cohp_keys:
-        fig, (ax_cohp, ax_pdos) = plt.subplots(
-            1, 2, sharey=True, figsize=figsize or (9.0, 7.0), layout="constrained",
-            gridspec_kw={"width_ratios": width_ratios, "wspace": 0.04},
-        )
+        axs = list(axs)
+        ax_cohp = axs.pop(0)
+        if with_cobi:
+            ax_cobi = axs.pop(0)
+        ax_pdos = axs.pop(0)
+        if with_doe:
+            ax_doe = axs.pop(0)
     else:
         fig, ax_pdos = plt.subplots(1, 1, figsize=figsize or (9.0, 7.0), layout="constrained")
         ax_cohp = None
+    panels = [a for a in (ax_cohp, ax_cobi, ax_pdos, ax_doe) if a is not None]
 
     if ax_cohp is not None:
         for i, k in enumerate(cohp_keys):
@@ -4089,7 +5076,7 @@ def plot_pdos_cohp_figure(
             spec = run.control.analysis_specs[k - 1] if k <= len(run.control.analysis_specs) else None
             color = resolve_pdos_color(spec.color if spec is not None else None, i)
             fill_alpha = spec.alpha if spec is not None else 0.5
-            ax_cohp.fill_betweenx(cdf["energy"], 0, cdf["cohp"], color=color, alpha=fill_alpha)
+            _fill_fermi_aware(ax_cohp, cdf["energy"], cdf["cohp"], color, fill_alpha, e_fermi)
             ax_cohp.plot(cdf["cohp"], cdf["energy"], color=color, lw=0.8, label=label_of(cdf, k))
         ax_cohp.axvline(0, color="0.3", lw=0.6)
         ax_cohp.set_xlabel("-COHP / eV")
@@ -4104,14 +5091,16 @@ def plot_pdos_cohp_figure(
             spec = run.control.analysis_specs[k - 1] if k <= len(run.control.analysis_specs) else None
             color = resolve_pdos_color(spec.color if spec is not None else None, i)
             fill_alpha = spec.alpha if spec is not None else 0.5
-            ax_cobi.fill_betweenx(cdf["energy"], 0, cdf["cobi"], color=color, alpha=fill_alpha)
+            _fill_fermi_aware(ax_cobi, cdf["energy"], cdf["cobi"], color, fill_alpha, e_fermi)
             ax_cobi.plot(cdf["cobi"], cdf["energy"], color=color, lw=0.8)
         ax_cobi.axvline(0, color="0.3", lw=0.6)
         ax_cobi.set_xlabel("COBI / eV$^{-1}$")
 
+    doe_tops = _draw_doe_panel(ax_doe, run) if ax_doe is not None else []
+
     ax_pdos.fill_betweenx(
         energy, envelope, total_curve, where=(total_curve >= envelope),
-        interpolate=True, color="0.5", alpha=0.3,
+        interpolate=True, color="0.5", alpha=0.3, linewidth=0,
     )
     ax_pdos.plot(total_curve, energy, color="black", lw=1.0, label="Total DOS")
     spin_key = "alpha" if run.cohp_header.n_spin == 1 else "sum"
@@ -4121,7 +5110,7 @@ def plot_pdos_cohp_figure(
         fill_alpha = spec.alpha if spec is not None else 0.5
         df = run.pdos_profiles[k]
         curve = curves[k]
-        ax_pdos.fill_betweenx(energy, 0, curve, color=color, alpha=fill_alpha)
+        _fill_fermi_aware(ax_pdos, energy, curve, color, fill_alpha, e_fermi)
         ax_pdos.plot(curve, energy, color=color, lw=0.6, label=label_of(df, k))
         if spec is not None and (spec.plot_band_center or spec.plot_band_width):
             # PLOTC/PLOTW on this set's PDOS directive: draw its (Fermi-window)
@@ -4131,21 +5120,30 @@ def plot_pdos_cohp_figure(
             bm = df.attrs["band_metrics"][spin_key]
             band_c = bm["band_center_fermi_window"]
             band_w = bm["bandwidth_fermi_window"] ** 0.5
+            cond_c = bm["band_center_conduction"]
+            cond_w = bm["bandwidth_conduction"] ** 0.5
+            has_cond = cond_c == cond_c  # False for NaN: no state above the Fermi level in the window
             name = df.attrs.get("legend") or f"pdos #{k}"  # only the pDOS panel gets the legend entries
-            for ax in (a for a in (ax_cohp, ax_cobi, ax_pdos) if a is not None):
+            for ax in panels:
                 if spec.plot_band_width:
                     ax.axhspan(band_c - band_w, band_c + band_w, color=color, alpha=0.12, lw=0,
                                label=f"{name}, bandwidth (+/- 1 sigma)" if ax is ax_pdos else None)
+                    if has_cond:
+                        ax.axhspan(cond_c - cond_w, cond_c + cond_w, color=color, alpha=0.07, lw=0,
+                                   label=f"{name}, conduction bandwidth (+/- 1 sigma)" if ax is ax_pdos else None)
                 if spec.plot_band_center:
                     ax.axhline(band_c, color=color, lw=0.8, linestyle="--",
                                label=f"{name}, band center" if ax is ax_pdos else None)
+                    if has_cond:
+                        ax.axhline(cond_c, color=color, lw=0.8, linestyle=":",
+                                   label=f"{name}, conduction band center" if ax is ax_pdos else None)
     ax_pdos.axvline(0, color="0.3", lw=0.6)
     ax_pdos.set_xlabel("DOS / states eV$^{-1}$")
     if ax_cohp is None:
         ax_pdos.set_ylabel("E / eV")
 
     if show_fermi:
-        for ax in (a for a in (ax_cohp, ax_cobi, ax_pdos) if a is not None):
+        for ax in panels:
             ax.axhline(e_fermi, color="firebrick", lw=2.0,
                        label="Fermi level" if ax is ax_pdos else None)
     ax_pdos.legend(fontsize=8, frameon=False, loc="lower right")
@@ -4154,8 +5152,10 @@ def plot_pdos_cohp_figure(
     hi = e_max if e_max is not None else (run.control.plot_emax if run.control.plot_emax is not None else float(energy.max()))
     ax_pdos.set_ylim(lo, hi)
     if e_min is not None or e_max is not None or run.control.plot_emin is not None or run.control.plot_emax is not None:
-        for ax in (a for a in (ax_cohp, ax_cobi, ax_pdos) if a is not None):
+        for ax in panels + doe_tops:
             _fit_x_to_window(ax, lo, hi)
+    for ax in doe_tops:
+        _align_zero(ax_doe, ax)
     if ax_cobi is not None:
         return fig, (ax_cohp, ax_cobi, ax_pdos)
     return fig, ((ax_cohp, ax_pdos) if ax_cohp is not None else ax_pdos)
@@ -4177,6 +5177,14 @@ def build_cohp_coop_csv(run: "SelectLobster") -> pd.DataFrame:
             out[f"cobi_{k}"] = df["cobi"].to_numpy()
         if "coop" in df.columns:
             out[f"coop_{k}"] = df["coop"].to_numpy()
+    doe = getattr(run, "doe_data", None)
+    if doe is not None:
+        out["doe"] = doe["doe"].to_numpy()
+        out["idoe"] = doe["idoe"].to_numpy()
+        total = total_cohp_profile(run)
+        if total is not None:
+            out["cohp_total"] = total["cohp"].to_numpy()
+            out["icohp_total"] = total["icohp"].to_numpy()
     return pd.DataFrame(out)
 
 
@@ -4257,7 +5265,7 @@ def write_pdos_cohp_plot_script(
         alpha = spec.alpha if spec is not None else 0.5
         label = df.attrs.get("legend") or df.attrs.get("comment") or str(k)
         band_label = df.attrs.get("legend") or f"pdos #{k}"
-        band_center = band_width = None
+        band_center = band_width = cond_center = cond_width = None
         wants_band_center = spec is not None and getattr(spec, "plot_band_center", False)
         wants_band_width = spec is not None and getattr(spec, "plot_band_width", False)
         if wants_band_center or wants_band_width:
@@ -4273,9 +5281,16 @@ def write_pdos_cohp_plot_script(
                 (center_value, float(bm["bandwidth_fermi_window"] ** 0.5))
                 if wants_band_width else None
             )
+            cond_value = float(bm["band_center_conduction"])
+            if cond_value == cond_value:  # NaN: no state above the Fermi level in the window
+                cond_center = cond_value if wants_band_center else None
+                cond_width = (
+                    (cond_value, float(bm["bandwidth_conduction"] ** 0.5)) if wants_band_width else None
+                )
         return {
             "key": k, "color": color, "alpha": alpha, "label": label, "band_label": band_label,
             "band_center": band_center, "band_width": band_width,
+            "cond_center": cond_center, "cond_width": cond_width,
         }
 
     pdos_entries = [
@@ -4296,10 +5311,17 @@ def write_pdos_cohp_plot_script(
     pdos_list_repr = ",\n".join(
         f'    {{"col": "dos_alpha_{e["key"]}", "label": {e["label"]!r}, "color": {e["color"]!r}, '
         f'"alpha": {e["alpha"]!r}, "band_label": {e["band_label"]!r}, '
-        f'"band_center": {e["band_center"]!r}, "band_width": {e["band_width"]!r}}}'
+        f'"band_center": {e["band_center"]!r}, "band_width": {e["band_width"]!r}, '
+        f'"cond_center": {e["cond_center"]!r}, "cond_width": {e["cond_width"]!r}}}'
         for e in pdos_entries
     )
     with_cobi = bool(cohp_entries) and run.cobi_data is not None
+    doe = getattr(run, "doe_data", None)
+    with_doe = doe is not None and bool(cohp_entries)
+    e_band = float(doe.attrs["band_energy"]) if with_doe else 0.0
+    total_cohp = total_cohp_profile(run) if with_doe else None
+    with_doe = with_doe and total_cohp is not None
+    icohp_fermi = float(total_cohp.attrs["icohp_fermi"]) if with_doe else 0.0
     cohp_list_repr = ",\n".join(
         f'    {{"col": "cohp_{e["key"]}", '
         + (f'"cobi_col": "cobi_{e["key"]}", ' if with_cobi else "")
@@ -4340,7 +5362,8 @@ DATA_DIR = Path(__file__).parent
 # were not used. "band_label" names the set in the legend entries of its dashed
 # band-center line and shaded bandwidth (its LEGEND, else "pdos #<k>"). "band_center" (an energy, eV) and "band_width" (a (center,
 # half_width) pair) are set only for a set whose PDOS directive used
-# PLOTC/PLOTW; None otherwise.
+# PLOTC/PLOTW; None otherwise. "cond_center" and "cond_width" are the same for
+# the conduction band (the empty states of the energy window, above the Fermi level).
 PDOS_SETS = [
 {pdos_list_repr}
 ]
@@ -4355,9 +5378,22 @@ PDOS_SETS = [
 # COHP one ("cobi_col" is the "cobi_<k>" column of cohp_coop.csv).
 COBI_SHOWN = {with_cobi!r}
 
+# True when a narrow fourth panel, right of the pDOS one, shows the total -COHP of the listed pairs and
+# -DOE (Kuepers et al., Angew. Chem. Int. Ed. 2017, 56, 10204), each with its integral. The columns
+# "cohp_total", "icohp_total", "doe" and "idoe" of cohp_coop.csv hold them (the first two are the
+# curve and the integral of the -COHP of every pair of COHPCAR.lobster, the spins added). E_BAND (eV)
+# is the integral of the DOE up to the Fermi level, and ICOHP_FERMI (eV) the one of the total COHP.
+DOE_SHOWN = {with_doe!r}
+E_BAND = {e_band!r}
+ICOHP_FERMI = {icohp_fermi!r}
+
 # Fermi energy (eV), drawn as a horizontal reference line of width FERMI_LW (pt).
 E_FERMI = {e_fermi!r}
 FERMI_LW = 2.0
+
+# The fills are fainter above the Fermi level (empty states): fraction of the fill opacity kept there.
+# Use 1.0 for the same opacity everywhere.
+ABOVE_EF_ALPHA = {ABOVE_FERMI_ALPHA!r}
 
 # Energy-axis limits (eV); None means "use the full range in the data".
 E_MIN = {lo_repr}
@@ -4375,6 +5411,14 @@ def combined_dos(df: pd.DataFrame, col_alpha: str) -> "pd.Series":
     if col_beta in df.columns:
         return df[col_alpha] - df[col_beta]
     return df[col_alpha]
+
+
+def fill_fermi(ax, y, x, color, alpha: float) -> None:
+    """Fill between the axis and a curve, fainter above the Fermi level."""
+    y = np.asarray(y, dtype=float)
+    x = np.asarray(x, dtype=float)
+    ax.fill_betweenx(y, 0, x, where=y > E_FERMI, interpolate=True, color=color, alpha=alpha * ABOVE_EF_ALPHA, linewidth=0)
+    ax.fill_betweenx(y, 0, x, where=y <= E_FERMI, interpolate=True, color=color, alpha=alpha, linewidth=0)
 
 
 def fit_x_to_window(ax, y_lo: float, y_hi: float, margin: float = 0.05) -> None:
@@ -4399,6 +5443,17 @@ def fit_x_to_window(ax, y_lo: float, y_hi: float, margin: float = 0.05) -> None:
     ax.set_xlim(lo - pad if lo < 0 else 0.0, hi + pad if hi > 0 else 0.0)
 
 
+def align_zero(ax_ref, ax_twin) -> None:
+    """Give `ax_twin` limits whose zero falls where the zero of `ax_ref` falls."""
+    a, b = ax_ref.get_xlim()
+    c, d = ax_twin.get_xlim()
+    if not (a < 0.0 < b):
+        return
+    k = max(c / a if c < 0.0 else 0.0, d / b if d > 0.0 else 0.0)
+    if k > 0.0:
+        ax_twin.set_xlim(k * a, k * b)
+
+
 # --- Load the data -----------------------------------------------------------
 
 pdos_df = pd.read_csv(DATA_DIR / "pdos.csv")
@@ -4417,32 +5472,35 @@ cohp_df = pd.read_csv(DATA_DIR / "cohp_coop.csv")
 
 # --- Build the figure ----------------------------------------------------------
 
-ax_cobi = None
-if COHP_SETS and COBI_SHOWN:
-    # Three panels sharing the energy axis: COHP, COBI (same width and colors)
-    # and pDOS.
-    fig, (ax_cohp, ax_cobi, ax_pdos) = plt.subplots(
-        1, 3, sharey=True, figsize=(12.0, 7.0), layout="constrained",
-        gridspec_kw={{"width_ratios": (1.3, 1.3, 1.0), "wspace": 0.04}},
+ax_cobi = ax_doe = None
+if COHP_SETS:
+    # Panels sharing the energy axis: COHP, then COBI (same width and colors) if shown, pDOS, and a narrow
+    # fourth panel for the total COHP and the density of energy if shown. The COHP panels are drawn wider
+    # than the pDOS one, with a thin gap between them, matching the published figures this layout is
+    # modeled on. layout="constrained" (rather than fig.tight_layout()) is what makes that small, explicit
+    # gap actually stick instead of being silently re-adjusted.
+    ratios = [1.3] + ([1.3] if COBI_SHOWN else []) + [1.0] + ([0.7] if DOE_SHOWN else [])
+    fig, axs = plt.subplots(
+        1, len(ratios), sharey=True, figsize=(9.0 + 3.0 * COBI_SHOWN + 2.2 * DOE_SHOWN, 7.0),
+        layout="constrained", gridspec_kw={{"width_ratios": tuple(ratios), "wspace": 0.04}},
     )
-elif COHP_SETS:
-    # The COHP panel is drawn wider than the pDOS panel, with a thin gap between
-    # them, matching the published figures this layout is modeled on. layout=
-    # "constrained" (rather than fig.tight_layout()) is what makes that small,
-    # explicit gap actually stick instead of being silently re-adjusted.
-    fig, (ax_cohp, ax_pdos) = plt.subplots(
-        1, 2, sharey=True, figsize=(9.0, 7.0), layout="constrained",
-        gridspec_kw={{"width_ratios": (1.3, 1.0), "wspace": 0.04}},
-    )
+    axs = list(axs)
+    ax_cohp = axs.pop(0)
+    if COBI_SHOWN:
+        ax_cobi = axs.pop(0)
+    ax_pdos = axs.pop(0)
+    if DOE_SHOWN:
+        ax_doe = axs.pop(0)
 else:
     fig, ax_pdos = plt.subplots(1, 1, figsize=(9.0, 7.0), layout="constrained")
     ax_cohp = None
+panels = [a for a in (ax_cohp, ax_cobi, ax_pdos, ax_doe) if a is not None]
 
 # -- COHP panel (left) --
 if ax_cohp is not None:
     for cohp_set in COHP_SETS:
         cohp_curve = cohp_df[cohp_set["col"]]
-        ax_cohp.fill_betweenx(cohp_df["energy"], 0, cohp_curve, color=cohp_set["color"], alpha=cohp_set["alpha"])
+        fill_fermi(ax_cohp, cohp_df["energy"], cohp_curve, cohp_set["color"], cohp_set["alpha"])
         ax_cohp.plot(cohp_curve, cohp_df["energy"], color=cohp_set["color"], lw=0.8, label=cohp_set["label"])
     ax_cohp.axvline(0, color="0.3", lw=0.6)
     ax_cohp.set_xlabel("-COHP / eV")
@@ -4454,11 +5512,43 @@ if ax_cohp is not None:
 if ax_cobi is not None:
     for cohp_set in COHP_SETS:
         cobi_curve = cohp_df[cohp_set["cobi_col"]]
-        ax_cobi.fill_betweenx(cohp_df["energy"], 0, cobi_curve, color=cohp_set["color"], alpha=cohp_set["alpha"])
+        fill_fermi(ax_cobi, cohp_df["energy"], cobi_curve, cohp_set["color"], cohp_set["alpha"])
         ax_cobi.plot(cobi_curve, cohp_df["energy"], color=cohp_set["color"], lw=0.8)
     ax_cobi.axvline(0, color="0.3", lw=0.6)
     ax_cobi.set_xlabel("COBI / eV$^{{-1}}$")
     ax_cobi.axhline(E_FERMI, color="firebrick", lw=FERMI_LW)
+
+# -- Fourth panel: total -COHP and -DOE, each with its integral --
+# Three horizontal scales, with their zeros aligned: the total -COHP of the listed pairs and its integral
+# (black, bottom), -DOE (blue, first scale above) and -integral of DOE (blue dashed, second scale above).
+# The DOE holds the on-site terms too, so it is 30 to 50 times larger than the COHP.
+doe_tops = []
+if ax_doe is not None:
+    BLUE = "tab:blue"
+    ax_doe.plot(cohp_df["cohp_total"], cohp_df["energy"], color="black", lw=1.0, label="-COHP")
+    ax_doe.plot(cohp_df["icohp_total"], cohp_df["energy"], color="black", lw=1.0, linestyle="--",
+                label=f"-ICOHP\\nICOHP = {{ICOHP_FERMI:.1f}} eV")
+    ax_doe.axvline(0, color="0.3", lw=0.6)
+    ax_doe.set_xlabel("-COHP, -ICOHP / eV")
+    top1 = ax_doe.twiny()
+    top1.plot(-cohp_df["doe"], cohp_df["energy"], color=BLUE, lw=1.0, label="-DOE")
+    top1.set_xlabel("-DOE / eV.eV$^{{-1}}$", color=BLUE)
+    top1.tick_params(axis="x", colors=BLUE)
+    top1.spines["top"].set_color(BLUE)
+    top2 = ax_doe.twiny()
+    top2.spines["top"].set_position(("outward", 42))
+    for side in ("left", "right", "bottom"):
+        top2.spines[side].set_visible(False)
+    top2.plot(-cohp_df["idoe"], cohp_df["energy"], color=BLUE, lw=1.2, linestyle="--",
+              label=rf"-$\\int$DOE dE" + "\\n" + rf"$E_{{{{band}}}}$ = {{E_BAND:.1f}} eV")
+    top2.set_xlabel(r"-$\\int$DOE dE / eV", color=BLUE)
+    top2.tick_params(axis="x", colors=BLUE)
+    top2.spines["top"].set_color(BLUE)
+    handles = [h for h in ax_doe.get_lines() + top1.get_lines() + top2.get_lines()
+               if not h.get_label().startswith("_")]
+    top2.legend(handles, [h.get_label() for h in handles], fontsize=6.5, loc="center left",
+                bbox_to_anchor=(0.0, 0.3), frameon=True, framealpha=0.85, edgecolor="none")
+    doe_tops = [top1, top2]
 
 # -- pDOS panel (right) --
 # Total DOS: black line, with a gray fill limited to where the total curve sits
@@ -4466,17 +5556,17 @@ if ax_cobi is not None:
 # to the baseline, since that part is already shown by the projections below it.
 ax_pdos.fill_betweenx(
     energy, envelope, total_curve, where=(total_curve >= envelope),
-    interpolate=True, color="0.5", alpha=0.3,
+    interpolate=True, color="0.5", alpha=0.3, linewidth=0,
 )
 ax_pdos.plot(total_curve, energy, color="black", lw=1.0, label="Total DOS")
 
 for pdos_set, curve in zip(PDOS_SETS, pdos_curves):
-    ax_pdos.fill_betweenx(energy, 0, curve, color=pdos_set["color"], alpha=pdos_set["alpha"])
+    fill_fermi(ax_pdos, energy, curve, pdos_set["color"], pdos_set["alpha"])
     ax_pdos.plot(curve, energy, color=pdos_set["color"], lw=0.6, label=pdos_set["label"])
     # PLOTC/PLOTW on this set's PDOS directive: a dashed band-center line and/or
     # a shaded +/- one standard deviation band, in the set's own color, across
     # all panels; only the pDOS panel gets the legend entries.
-    for ax in (a for a in (ax_cohp, ax_cobi, ax_pdos) if a is not None):
+    for ax in panels:
         if pdos_set["band_width"] is not None:
             center, half_width = pdos_set["band_width"]
             ax.axhspan(center - half_width, center + half_width, color=pdos_set["color"], alpha=0.12, lw=0,
@@ -4484,9 +5574,18 @@ for pdos_set, curve in zip(PDOS_SETS, pdos_curves):
         if pdos_set["band_center"] is not None:
             ax.axhline(pdos_set["band_center"], color=pdos_set["color"], lw=0.8, linestyle="--",
                        label=pdos_set["band_label"] + ", band center" if ax is ax_pdos else None)
+        if pdos_set["cond_width"] is not None:
+            center, half_width = pdos_set["cond_width"]
+            ax.axhspan(center - half_width, center + half_width, color=pdos_set["color"], alpha=0.07, lw=0,
+                       label=pdos_set["band_label"] + ", conduction bandwidth (+/- 1 sigma)" if ax is ax_pdos else None)
+        if pdos_set["cond_center"] is not None:
+            ax.axhline(pdos_set["cond_center"], color=pdos_set["color"], lw=0.8, linestyle=":",
+                       label=pdos_set["band_label"] + ", conduction band center" if ax is ax_pdos else None)
 
 ax_pdos.axvline(0, color="0.3", lw=0.6)
 ax_pdos.axhline(E_FERMI, color="firebrick", lw=FERMI_LW, label="Fermi level")
+if ax_doe is not None:
+    ax_doe.axhline(E_FERMI, color="firebrick", lw=FERMI_LW)
 ax_pdos.set_xlabel("DOS / states eV$^{{-1}}$")
 if ax_cohp is None:
     ax_pdos.set_ylabel("E / eV")
@@ -4499,8 +5598,10 @@ ax_pdos.set_ylim(
 if E_MIN is not None or E_MAX is not None:
     # Scale each panel on the data inside the energy window only.
     y_lo, y_hi = ax_pdos.get_ylim()
-    for ax in (a for a in (ax_cohp, ax_cobi, ax_pdos) if a is not None):
+    for ax in panels + doe_tops:
         fit_x_to_window(ax, y_lo, y_hi)
+for ax in doe_tops:
+    align_zero(ax_doe, ax)
 
 fig.savefig(Path(__file__).with_suffix(".svg"))
 plt.show()
@@ -4931,7 +6032,7 @@ def jmol_mo_script_items(run: "SelectLobster", output_dir: str | Path) -> list[d
         text = "\n".join([
             f'load "{mlf}" filter "nosort";',
             "# Orbital numbers are the ones of the MO column of the MO tab, whose Jmol buttons show one orbital.",
-            "# Commands to show an orbital: mo 25;  mo fill nomesh translucent 0.4;  mo HOMO;  mo LUMO;  mo cutoff 0.02;  mo color red blue;",
+            "# Commands to show an orbital (type them in the console): mo 25  /  mo fill nomesh translucent 0.4  /  mo HOMO  /  mo LUMO  /  mo cutoff 0.02  /  mo color red blue",
         ]) + "\n"
         item = {"key": f"mo_k{ik + 1:03d}", "title": f"Molecular orbitals, k-point {ik + 1} ({mlf})",
                 "file": f"jmol_mo_k{ik + 1:03d}.spt", "text": text}
@@ -5208,21 +6309,39 @@ def _strip_comment(line: str) -> str:
 
 
 def _parse_atom_range(token: str) -> list[int]:
-    """Expand ``"5"`` or ``"1-13"`` into a list of 1-indexed atom numbers."""
-    m = re.fullmatch(r"(\d+)(?:-(\d+))?", token)
-    if m is None:
-        raise ValueError(f"cannot read the atom range {token!r}")
-    first = int(m.group(1))
-    last = int(m.group(2)) if m.group(2) else first
-    if last < first:
-        raise ValueError(f"descending atom range {token!r}")
-    return list(range(first, last + 1))
+    """Expand ``"5"``, ``"1-13"`` or ``"1-12,14,16-18"`` into a list of 1-indexed atom numbers.
+
+    No blank is allowed in the token: the pieces are separated by commas only."""
+    atoms: list[int] = []
+    for piece in token.split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", piece)
+        if m is None:
+            raise ValueError(f"cannot read the atom range {token!r}")
+        first = int(m.group(1))
+        last = int(m.group(2)) if m.group(2) else first
+        if last < first:
+            raise ValueError(f"descending atom range {token!r}")
+        atoms += range(first, last + 1)
+    return atoms
+
+
+def _split_map_columns(text: str) -> list[str]:
+    """The two columns of an atom map line.
+
+    With a ``;`` or a ``|`` between the columns, blanks inside a column are ignored,
+    so ``1-12, 14 ; 1-13`` is read as ``1-12,14`` and ``1-13``; without it, the
+    columns are separated by blanks, as in ``1-12,14  1-13``."""
+    for sep in (";", "|"):
+        if sep in text:
+            return ["".join(part.split()) for part in text.split(sep)]
+    return text.split()
 
 
 def read_atom_map(
     path: str | Path | None,
     ref_symbols: list[str],
     sys_symbols: list[str],
+    unlisted_by_number: bool = True,
 ) -> np.ndarray:
     """Match the atoms of a system with those of the reference.
 
@@ -5233,7 +6352,8 @@ def read_atom_map(
     ``#``. An atom of the system that is not listed is matched with the
     reference atom of the same number, unless that number is already used,
     which is an error; atoms beyond the size of the reference are left
-    unmatched.
+    unmatched. With ``unlisted_by_number=False`` an atom that is not listed
+    has no counterpart (maps of a reaction, which are complete one-to-one lists).
 
     Parameters
     ----------
@@ -5243,6 +6363,8 @@ def read_atom_map(
         Element symbols of the reference.
     sys_symbols : list of str
         Element symbols of the system.
+    unlisted_by_number : bool, default True
+        Match an unlisted atom with the reference atom of the same number.
 
     Returns
     -------
@@ -5266,7 +6388,7 @@ def read_atom_map(
             line = _strip_comment(raw)
             if not line:
                 continue
-            tokens = line.split()
+            tokens = _split_map_columns(line)
             where = f"{Path(path).name}, line {number}"
             if len(tokens) != 2:
                 raise ValueError(f"{where}: expected two columns, got {line!r}")
@@ -5288,7 +6410,7 @@ def read_atom_map(
                 if r:
                     claimed[r] = s
     for s in range(1, n_sys + 1):
-        if listed[s - 1] or s > n_ref:
+        if listed[s - 1] or s > n_ref or (path is not None and not unlisted_by_number):
             continue
         if s in claimed:
             raise ValueError(
@@ -5307,7 +6429,7 @@ def read_atom_map(
         raise ValueError(
             "matched atoms of different elements: " + ", ".join(wrong[:5])
             + (" ..." if len(wrong) > 5 else "")
-            + f". Add or correct {_ATOMMAP_NAME}."
+            + ". Add or correct the atom map."
         )
     return mapping
 
@@ -5449,6 +6571,16 @@ def _cohp_line(kind: str, total_ev: float, per_pair_ev: float) -> str:
             f"   per pair: {per_pair_ev:6.2f} eV = {ev_to_kcal_per_mol(per_pair_ev):7.1f} kcal.mol-1")
 
 
+def _band_energy_line(doe: pd.DataFrame) -> str:
+    """Report line of the band energy, the integral of the DOE up to the Fermi level."""
+    per_spin = doe.attrs["band_energy_spin"]
+    detail = ""
+    if len(per_spin) == 2:
+        detail = f"  (alpha {per_spin[0]:.2f}, beta {per_spin[1]:.2f})"
+    return (f"Band energy E_band (integral of the DOE up to E_F, whole cell): "
+            f"{doe.attrs['band_energy']:.2f} eV{detail}")
+
+
 def _cobi_line(total: float, per_pair: float, icohp_ev: float, n_pairs: int) -> str:
     """Report line of the integrated COBI of an analysis, the bond order of its pairs.
 
@@ -5539,6 +6671,52 @@ def _safe_name(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text.strip()).strip("_") or "x"
 
 
+def check_lobster_complete(directory: str | Path, structure: str | Path = "CONTCAR") -> list[str]:
+    """Reasons why a LOBSTER calculation cannot be used, empty if it looks complete.
+
+    The calculation must have ended (``lobsterout`` has its "finished in" line, when
+    the file is there) and the files that selectLOBSTER reads must exist:
+    the structure, ``COHPCAR.lobster``, ``ICOHPLIST.lobster`` and ``DOSCAR.lobster``.
+
+    Parameters
+    ----------
+    directory : str or Path
+        LOBSTER folder (a ``.zip`` is accepted, like everywhere else).
+    structure : str or Path, default "CONTCAR"
+        Structure file name.
+
+    Returns
+    -------
+    list of str
+        One message per problem.
+    """
+    directory = Path(directory)
+    if not directory.exists():
+        return [f"{directory} does not exist"]
+    problems = []
+    try:
+        folder = _extract_zip_if_needed(directory)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        return [f"{directory} cannot be read ({exc})"]
+    for name in ("COHPCAR.lobster", "ICOHPLIST.lobster", "DOSCAR.lobster"):
+        try:
+            _find_lobster_file(folder, name)
+        except FileNotFoundError:
+            problems.append(f"{name} is missing")
+    if not Path(structure).is_absolute() and not (folder / structure).exists():
+        try:
+            _find_lobster_file(folder, str(structure))
+        except FileNotFoundError:
+            problems.append(f"{structure} is missing")
+    try:
+        text = _find_lobster_file(folder, "lobsterout").read_text(errors="replace")
+    except (FileNotFoundError, OSError):
+        text = None
+    if text is not None and not re.search(r"finished in\s+\d+ h", text):
+        problems.append("lobsterout has no 'finished in' line: LOBSTER did not finish")
+    return problems
+
+
 def _diff_atom_table(run: "SelectLobster", plotc: list[int]) -> pd.DataFrame:
     """Per-atom values compared by --diff, indexed by atom number from 1.
 
@@ -5561,13 +6739,18 @@ def _diff_atom_table(run: "SelectLobster", plotc: list[int]) -> pd.DataFrame:
     for k in plotc:
         centers = np.mean([run.per_atom_band_center_f(k, s) for s in spins], axis=0)
         table[f"bc{k}"] = centers - run.cohp_header.e_fermi
+        centers_c = np.mean([run.per_atom_band_center_f(k, s, "conduction") for s in spins], axis=0)
+        table[f"cc{k}"] = centers_c - run.cohp_header.e_fermi
+        table[f"ne{k}"] = run.per_atom_electrons(k)
     return table
 
 
 def _diff_pairs(run: "SelectLobster", spec_index: int, to_ref: dict[int, int] | None) -> dict:
     """Selected pairs of one cohpGenerator line, keyed by reference atoms.
 
-    The value is -ICOHP summed over spins, so bonding is positive. A key
+    The value is a tuple ``(distance, -ICOHP, ICOBI)``, both summed over
+    the spins (ICOBI is NaN without ``ICOBILIST.lobster``), so bonding is
+    positive. A key
     is ``(i, j, n)``: the two atom numbers, sorted, and the rank ``n`` by
     distance among the contacts between the same two atoms (periodic
     images). `to_ref` translates atom numbers of a system into reference
@@ -5580,39 +6763,53 @@ def _diff_pairs(run: "SelectLobster", spec_index: int, to_ref: dict[int, int] | 
     for p in run._select_pairs(spec):
         _, i1, _, i2, dist = labels[p]
         value = float(-run.icohp[:, p].sum())
+        cobi = float(run.icobi[:, p].sum()) if run.icobi is not None else float("nan")
         if to_ref is None:
             key = tuple(sorted((i1, i2)))
         else:
             r1, r2 = to_ref.get(i1, 0), to_ref.get(i2, 0)
             key = tuple(sorted((r1, r2))) if r1 and r2 else ("new",) + tuple(sorted((i1, i2)))
-        groups.setdefault(key, []).append((dist, value))
+        groups.setdefault(key, []).append((dist, value, cobi))
     pairs = {}
     for key, items in groups.items():
-        for rank, (dist, value) in enumerate(sorted(items)):
-            pairs[key + (rank,)] = (dist, value)
+        for rank, (dist, value, cobi) in enumerate(sorted(items)):
+            pairs[key + (rank,)] = (dist, value, cobi)
     return pairs
 
 
 def _load_diff_run(directory: Path, control: Path, structure: Path,
                    core_surface: Path | None, label: str,
-                   is_reference: bool = False) -> "SelectLobster":
+                   is_reference: bool = False, translation=None,
+                   core_surface_of_product=None) -> "SelectLobster":
     """Run the standard pipeline on one directory, keeping only the notes.
 
     For a reference, the atoms of the control file that it does not have
-    (adsorbate atoms in a bare cluster) are ignored."""
+    (adsorbate atoms in a bare cluster) are ignored. `translation`, for a reactant
+    of ``--reaction``, gives the atoms of the control file (numbered as the product)
+    in the numbering of this run, from its symbols."""
     import contextlib
     import io
 
+    global _STRUCTURE_COPIES_DIR
     buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer):
-        run = SelectLobster(
-            structure_file=structure, control_file=control, lobster_dir=directory,
-            core_surface_file=core_surface, auto_run=False,
-        )
-        run.clip_to_structure = is_reference
-        run.run()
+    previous = _STRUCTURE_COPIES_DIR
+    with tempfile.TemporaryDirectory(prefix="selectlobster_") as scratch:
+        # CONTCAR.xyz and .cif go to a scratch folder: --diff writes nothing in the folders it reads
+        _STRUCTURE_COPIES_DIR = Path(scratch)
+        try:
+            with contextlib.redirect_stdout(buffer):
+                run = SelectLobster(
+                    structure_file=structure, control_file=control, lobster_dir=directory,
+                    core_surface_file=core_surface, auto_run=False,
+                )
+                run.clip_to_structure = is_reference
+                run.atom_translation_factory = translation
+                run.core_surface_of_product = core_surface_of_product
+                run.run()
+        finally:
+            _STRUCTURE_COPIES_DIR = previous
     for line in buffer.getvalue().splitlines():
-        if "Note:" in line:
+        if "Note:" in line and "were missing, so they were written" not in line:
             print(f"[{label}] {line[line.index('Note:'):]}")
     return run
 
@@ -5627,6 +6824,275 @@ def _symmetric_range(values: np.ndarray) -> float:
     finite = values[np.isfinite(values)]
     top = float(np.abs(finite).max()) if finite.size else 0.0
     return max(0.1, math.ceil(top * 10 - 1e-9) / 10)
+
+
+# ---------------------------------------------------------------------------
+# --diff: tables of differences by property, times, file sizes, lobsterin
+# ---------------------------------------------------------------------------
+
+#: Per-atom properties compared by --diff, by family: ``(key, label, unit)``.
+#: The band centers of the pDOS sets with PLOTC are added to the family
+#: "Band centers" for each comparison.
+DIFF_FAMILIES: dict[str, list[tuple[str, str, str]]] = {
+    "Charges": [
+        ("q_mull", "Mulliken, LOBSTER", "e"),
+        ("q_loew", "Loewdin, LOBSTER", "e"),
+        ("q_pdos_smear", "pDOS, with smearing", "e"),
+    ],
+    "Magnetic moments": [
+        ("magmom_smear", "Total, with smearing", "muB"),
+        ("magmom_s", "s, with smearing", "muB"),
+        ("magmom_p", "p, with smearing", "muB"),
+        ("magmom_d", "d, with smearing", "muB"),
+    ],
+    "Band centers": [
+        ("d_center", "d band center, valence", "eV vs E_F"),
+        ("d_center_cond", "d band center, conduction", "eV vs E_F"),
+        ("d_center_full", "d band center, whole d band", "eV vs E_F"),
+        ("d_electrons", "d electrons, valence", "e"),
+    ],
+    "Bonding": [
+        ("valence", "Valence", "bond order"),
+        ("ox", "Oxidation score", ""),
+        ("n_contacts", "Contacts", ""),
+        ("icohp_sum", "-ICOHP sum", "eV"),
+        ("icohp_mean", "-ICOHP mean", "eV"),
+        ("icobi_sum", "ICOBI sum", "bond order"),
+        ("icobi_mean", "ICOBI mean", "bond order"),
+        ("valence_far", "Far valence", "bond order"),
+    ],
+}
+
+
+def read_lobster_times(lobster_dir: str | Path) -> dict[str, float]:
+    """Wall, user and system time of the LOBSTER run, in seconds, from ``lobsterout``.
+
+    Returns
+    -------
+    dict
+        Keys ``wall``, ``user`` and ``sys``; empty if ``lobsterout`` is missing
+        or has no timing lines.
+    """
+    try:
+        text = _find_lobster_file(Path(lobster_dir), "lobsterout").read_text(errors="replace")
+    except (FileNotFoundError, OSError):
+        return {}
+    out: dict[str, float] = {}
+    for h, m, s, ms, kind in re.findall(
+            r"(\d+)\s*h\s+(\d+)\s*min\s+(\d+)\s*s\s+(\d+)\s*ms of (wall|user|sys)\s+time", text):
+        out[kind] = 3600 * int(h) + 60 * int(m) + int(s) + int(ms) / 1000.0
+    return out
+
+
+def read_lobsterin_keywords(lobster_dir: str | Path) -> dict[str, list[str]]:
+    """Keywords of ``lobsterin``: lower-case keyword -> list of its argument strings.
+
+    A keyword that appears on several lines (``basisfunctions``,
+    ``cohpGenerator``) has one string per line. Comments are removed.
+    """
+    try:
+        text = _find_lobster_file(Path(lobster_dir), "lobsterin").read_text(errors="replace")
+    except (FileNotFoundError, OSError):
+        return {}
+    out: dict[str, list[str]] = {}
+    for raw in text.splitlines():
+        line = re.split(r"[!#]", raw, maxsplit=1)[0].strip()
+        if line:
+            tokens = line.split()
+            out.setdefault(tokens[0].lower(), []).append(" ".join(tokens[1:]))
+    return out
+
+
+def _normalise_argument(text: str) -> str:
+    """Arguments of a lobsterin line with numbers written canonically (-60. = -60)."""
+    parts = []
+    for token in text.split():
+        try:
+            parts.append(f"{float(token):g}")
+        except ValueError:
+            parts.append(token.lower())
+    return " ".join(parts)
+
+
+def diff_lobsterin(ref_dir: str | Path, sys_dir: str | Path) -> pd.DataFrame:
+    """Keywords of ``lobsterin`` that differ between two folders.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns ``keyword``, ``reference`` and ``system`` (``-`` where the
+        keyword is absent); empty if the two files hold the same keywords.
+    """
+    a, b = read_lobsterin_keywords(ref_dir), read_lobsterin_keywords(sys_dir)
+    rows = []
+    for key in sorted(set(a) | set(b)):
+        va = [_normalise_argument(t) for t in a.get(key, [])]
+        vb = [_normalise_argument(t) for t in b.get(key, [])]
+        if sorted(va) != sorted(vb):
+            def shown(values: dict) -> str:
+                if key not in values:
+                    return "-"
+                return " | ".join(values[key]).strip() or "(present)"
+
+            rows.append({"keyword": key, "reference": shown(a), "system": shown(b)})
+    return pd.DataFrame(rows, columns=["keyword", "reference", "system"])
+
+
+def _file_sizes(lobster_dir: Path) -> dict[str, float]:
+    """Size in MB of every ``*.lobster`` file of the folder (and of ``lobsterout``, ``lobsterin``)."""
+    sizes = {}
+    for path in sorted(Path(lobster_dir).iterdir()):
+        if path.is_file() and (path.suffix == ".lobster" or path.name in ("lobsterin", "lobsterout")):
+            sizes[path.name] = path.stat().st_size / 1e6
+    return sizes
+
+
+def _delta_frame(rows: list[tuple[str, float, float]], first: str) -> pd.DataFrame:
+    """Table ``first``, reference, system, delta, ratio from ``(name, ref, sys)`` rows."""
+    df = pd.DataFrame(rows, columns=[first, "reference", "system"])
+    df["delta"] = df["system"] - df["reference"]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        df["ratio"] = np.where(df["reference"] > 0, df["system"] / df["reference"], np.nan)
+    return df
+
+
+def _run_electrons(run: "SelectLobster") -> float:
+    """Electrons of the integrated total pDOS (with the smearing offset), both spins."""
+    total = run.pdos_profiles["total"].attrs["band_metrics"]
+    value = total["alpha"]["integrated_dos_smearing"]
+    if run.cohp_header.n_spin == 2:
+        value += total["beta"]["integrated_dos_smearing"]
+    return float(value)
+
+
+def _settings_frame(ref: "SelectLobster", run: "SelectLobster") -> pd.DataFrame:
+    """Numerical settings and global results of two runs, side by side."""
+    def spill(r: "SelectLobster", i: int) -> float:
+        s = read_lobster_spilling(r.lobster_dir)
+        return float(s[0][i]) if s else float("nan")
+
+    def sigma(r: "SelectLobster") -> float:
+        v = getattr(r, "lobster_sigma", None)
+        return float("nan") if v is None else float(v)
+
+    def shift(r: "SelectLobster") -> float:
+        return float(r.mid_gap["shift"]) if r.mid_gap is not None else 0.0
+
+    def magnetization(r: "SelectLobster") -> float:
+        return float(r.outcar_electron_count[1]) if r.outcar_electron_count is not None else float("nan")
+
+    items = [
+        ("Fermi level of VASP", "eV", lambda r: r.cohp_header.e_fermi),
+        ("Energy step", "eV", lambda r: r.cohp_header.delta_e),
+        ("Energy points", "", lambda r: r.cohp_header.n_bands),
+        ("Decimal places", "", lambda r: r.cohp_header.decimal_places),
+        ("Gaussian smearing of LOBSTER", "eV", sigma),
+        ("GAUSSIAN offset of selectLOBSTER", "eV", lambda r: r.control.gaussian_width),
+        ("Mid-gap shift of the integration limit", "eV", shift),
+        ("Electrons of the integrated pDOS", "e", _run_electrons),
+        ("Magnetization of VASP", "muB", magnetization),
+        ("Total spilling", "%", lambda r: spill(r, 0)),
+        ("Charge spilling", "%", lambda r: spill(r, 1)),
+    ]
+    rows = []
+    for name, unit, getter in items:
+        try:
+            a, b = float(getter(ref)), float(getter(run))
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+            a = b = float("nan")
+        rows.append({"quantity": name, "unit": unit, "reference": a, "system": b, "delta": b - a})
+    return pd.DataFrame(rows)
+
+
+def _times_frame(ref: "SelectLobster", run: "SelectLobster") -> pd.DataFrame:
+    """Run times in seconds: LOBSTER (``lobsterout``) and the steps of selectLOBSTER."""
+    rows = []
+    ta, tb = read_lobster_times(ref.lobster_dir), read_lobster_times(run.lobster_dir)
+    for kind, name in (("wall", "LOBSTER, wall time"), ("user", "LOBSTER, user time"),
+                       ("sys", "LOBSTER, system time")):
+        if kind in ta or kind in tb:
+            rows.append((name, ta.get(kind, np.nan), tb.get(kind, np.nan)))
+    steps = [k for k in ref.timings if k in run.timings] + [k for k in run.timings if k not in ref.timings]
+    for key in steps:
+        rows.append(("selectLOBSTER, " + key.replace("_", " "),
+                     ref.timings.get(key, np.nan), run.timings.get(key, np.nan)))
+    return _delta_frame(rows, "step")
+
+
+def _files_frame(ref: "SelectLobster", run: "SelectLobster") -> pd.DataFrame:
+    """Size in MB of the LOBSTER files of the two folders, with a total row."""
+    sa, sb = _file_sizes(ref.lobster_dir), _file_sizes(run.lobster_dir)
+    names = sorted(set(sa) | set(sb), key=lambda n: (-max(sa.get(n, 0), sb.get(n, 0)), n))
+    rows = [(n, sa.get(n, np.nan), sb.get(n, np.nan)) for n in names]
+    lob = [n for n in names if n.endswith(".lobster")]
+    rows.append(("All .lobster files", sum(sa.get(n, 0.0) for n in lob), sum(sb.get(n, 0.0) for n in lob)))
+    df = _delta_frame(rows, "file")
+    return pd.concat([df.iloc[[-1]], df.iloc[:-1]], ignore_index=True)
+
+
+def _diff_properties(run: "SelectLobster", desc: pd.DataFrame, plotc: list[int]) -> pd.DataFrame:
+    """Per-atom values compared by --diff (see `DIFF_FAMILIES`), indexed by atom from 1."""
+    ch = run.charges.set_index("atom")
+    nan = pd.Series(np.nan, index=desc.index)
+
+    def col(frame: pd.DataFrame, name: str) -> pd.Series:
+        return frame[name].reindex(desc.index) if name in frame.columns else nan
+
+    props = pd.DataFrame(index=desc.index)
+    props["q_mull"] = col(desc, "q_mulliken / e")
+    props["q_loew"] = col(desc, "q_loewdin / e")
+    props["q_pdos_smear"] = col(ch, "charge_smearing")
+    props["q_pdos"] = col(ch, "charge")
+    props["magmom_smear"] = col(ch, "magmom_smearing")
+    props["magmom"] = col(ch, "magmom")
+    for shell in ("s", "p", "d"):
+        props[f"magmom_{shell}"] = col(ch, f"magmom_{shell}_smearing")
+    props["d_center"] = col(desc, "d_center / eV")
+    props["d_electrons"] = col(desc, "d_electrons")
+    props["d_center_cond"] = col(desc, "d_center_cond / eV")
+    props["d_center_full"] = col(desc, "d_center_full / eV")
+    props["valence"] = col(desc, "valence")
+    props["ox"] = col(desc, "oxidation_score")
+    props["n_contacts"] = col(desc, "n_contacts")
+    props["icohp_sum"] = col(desc, "-icohp_sum / eV")
+    props["icohp_mean"] = col(desc, "-icohp_mean / eV")
+    props["icobi_sum"] = col(desc, "icobi_sum")
+    props["icobi_mean"] = col(desc, "icobi_mean")
+    props["valence_far"] = col(desc, "valence_far")
+    spins = ["alpha"] if run.cohp_header.n_spin == 1 else ["alpha", "beta"]
+    for k in plotc:
+        centers = np.mean([run.per_atom_band_center_f(k, s) for s in spins], axis=0)
+        props[f"bc{k}"] = pd.Series(centers - run.cohp_header.e_fermi, index=desc.index)
+        centers_c = np.mean([run.per_atom_band_center_f(k, s, "conduction") for s in spins], axis=0)
+        props[f"cc{k}"] = pd.Series(centers_c - run.cohp_header.e_fermi, index=desc.index)
+        props[f"ne{k}"] = pd.Series(run.per_atom_electrons(k), index=desc.index)
+    return props
+
+
+def _write_xyz(path: Path, symbols, xyz, comment: str = "") -> None:
+    """Write a plain XYZ file."""
+    lines = [str(len(symbols)), comment]
+    lines += [f"{s} {x:.6f} {y:.6f} {z:.6f}" for s, (x, y, z) in zip(symbols, xyz)]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _titled_xyz(folder: Path, source: str, key: str, comment: str) -> str:
+    """Copy the XYZ file `source` of `folder` as ``jmol_<key>.xyz`` with `comment` as its title line.
+
+    The Jmol window shows the file name and the title line of the structure it holds, so a copy
+    per script lets the title bar say what the script shows (charges, ICOBI, oxidation score...).
+    Returns the name of the copy, or `source` when it cannot be made.
+    """
+    try:
+        lines = (folder / source).read_text().splitlines()
+        if len(lines) < 3 or not lines[0].strip().isdigit():
+            return source
+        lines[1] = " ".join(str(comment).split())
+        name = f"jmol_{key}.xyz"
+        (folder / name).write_text("\n".join(lines) + "\n")
+        return name
+    except OSError:
+        return source
 
 
 @dataclass
@@ -5644,13 +7110,17 @@ class _RefContext:
     pairs: dict
     set_name: object
     spec_name: object
+    desc: "pd.DataFrame | None" = None
+    props: "pd.DataFrame | None" = None
 
 
 def _make_ref_context(ref_dir: Path, control: Path, structure: Path,
-                      core_surface: Path | None) -> _RefContext:
+                      core_surface: Path | None, label: str | None = None,
+                      translation=None, core_surface_of_product=None) -> _RefContext:
     """Run the pipeline on a reference folder and prepare what --diff compares."""
-    label = ref_dir.name or "Ref"
-    ref = _load_diff_run(ref_dir, control, structure, core_surface, label, is_reference=True)
+    label = label or ref_dir.name or "Ref"
+    ref = _load_diff_run(ref_dir, control, structure, core_surface, label, is_reference=True,
+                         translation=translation, core_surface_of_product=core_surface_of_product)
     fragments = [
         (k, s) for k, s in enumerate(ref.control.pdos_specs, start=1) if s.add_refs is not None
     ]
@@ -5665,27 +7135,125 @@ def _make_ref_context(ref_dir: Path, control: Path, structure: Path,
     def spec_name(k: int) -> str:
         return _safe_name(ref.control.analysis_specs[k].legend or f"cohp{k + 1}")
 
+    desc = atom_descriptor_table(ref)
     return _RefContext(
         label=label, run=ref, fragments=fragments, frag_atoms=frag_atoms, plotc=plotc,
         plotc_atoms=plotc_atoms, table=_diff_atom_table(ref, plotc), n_specs=n_specs,
         pairs={k: _diff_pairs(ref, k, None) for k in range(n_specs)},
         set_name=set_name, spec_name=spec_name,
+        desc=desc, props=_diff_properties(ref, desc, plotc),
     )
 
 
+def _fmt_seconds(value: float) -> str:
+    """``1 h 21 min 11 s`` style text of a duration in seconds, ``-`` for NaN."""
+    if value is None or not np.isfinite(value):
+        return "-"
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    h, rest = divmod(value, 3600)
+    m, sec = divmod(rest, 60)
+    if h:
+        return f"{sign}{int(h)} h {int(m):02d} min {sec:04.1f} s"
+    if m:
+        return f"{sign}{int(m)} min {sec:04.1f} s"
+    return f"{sign}{sec:.2f} s"
+
+
+def _print_diff_tables(tables: dict, label: str, ref_label: str) -> None:
+    """Terminal summary of the tables of differences of one system.
+
+    Full tables are in the window and in the ``diff_<system>_*.csv`` files; the
+    terminal shows the settings, the times, the sizes, the changed lobsterin
+    keywords and, for each property, the largest difference."""
+    print()
+    for line in _banner("Settings, times and files (system - reference)"):
+        print(line)
+    lob = tables["lobsterin"]
+    if len(lob):
+        print(" lobsterin keywords that differ")
+        for _, r in lob.iterrows():
+            print(f"   {r['keyword']:<22}{r['reference']}  ->  {r['system']}")
+    else:
+        print(" lobsterin: same keywords in both folders.")
+    st = tables["settings"]
+    print(f" {'quantity':<42}{'reference':>12}{'system':>12}{'delta':>12}")
+    for _, r in st.iterrows():
+        if np.isnan(r["reference"]) and np.isnan(r["system"]):
+            continue
+        mark = "" if abs(r["delta"]) < 1e-9 or np.isnan(r["delta"]) else "  *"
+        print(f" {r['quantity'] + ' / ' + r['unit'] if r['unit'] else r['quantity']:<42}"
+              f"{r['reference']:>12.4g}{r['system']:>12.4g}{r['delta']:>12.4g}{mark}")
+    print()
+    print(f" {'time':<34}{'reference':>19}{'system':>19}{'delta':>19}{'ratio':>8}")
+    for _, r in tables["times"].iterrows():
+        ratio = f"{r['ratio']:.2f}" if np.isfinite(r["ratio"]) else "-"
+        print(f" {r['step']:<34}{_fmt_seconds(r['reference']):>19}{_fmt_seconds(r['system']):>19}"
+              f"{_fmt_seconds(r['delta']):>19}{ratio:>8}")
+    print()
+    files = tables["files"]
+    print(f" {'LOBSTER files (MB)':<34}{'reference':>12}{'system':>12}{'delta':>12}{'ratio':>8}")
+    for _, r in files.head(8).iterrows():
+        ratio = f"{r['ratio']:.2f}" if np.isfinite(r["ratio"]) else "-"
+        print(f" {r['file']:<34}{r['reference']:>12.3f}{r['system']:>12.3f}{r['delta']:>+12.3f}{ratio:>8}")
+    if len(files) > 8:
+        print(f" ... {len(files) - 8} more files in diff_{_safe_name(label)}_files.csv")
+    print()
+    for line in _banner("Largest difference by property (system - reference)"):
+        print(line)
+    frame = tables["properties"]
+    print(f" {'property':<46}{'unit':<11}{'atoms':>6}{'max |delta|':>13}{'atom':>8}{'rms':>10}{'> 1 %':>7}")
+    for family, items in tables["families"].items():
+        for key, name, unit in items:
+            if f"{key}_d" not in frame.columns:
+                continue
+            d = frame[f"{key}_d"].to_numpy(dtype=float)
+            ok = np.isfinite(d)
+            if not ok.any():
+                continue
+            i = int(np.nanargmax(np.abs(d)))
+            ref_values = frame[f"{key}_ref"].to_numpy(dtype=float)
+            flagged = int(np.sum(ok & (np.abs(d) >= 1e-3) & (np.abs(d) > 0.01 * np.abs(ref_values))))
+            mark = f"{color.RED}{flagged:>7}{color.OFF}" if flagged else f"{flagged:>7}"
+            print(f" {family + ': ' + name:<46}{unit:<11}{int(ok.sum()):>6}{d[i]:>+13.4f}"
+                  f"{frame['symbol'].iloc[i] + str(int(frame['atom'].iloc[i])):>8}"
+                  f"{float(np.sqrt(np.mean(d[ok] ** 2))):>10.4f}{mark}")
+    print(" '> 1 %': atoms whose difference exceeds 1 % of the reference value (and 0.001).")
+
+
 def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
-              energies, control: Path, structure: Path, out: Path) -> dict:
-    """Compare one system with its reference and write its files; return its summary row."""
+              energies, control: Path, structure: Path, out: Path,
+              collect: dict | None = None, map_file: Path | None = None, strict_map: bool = False,
+              product_run: "SelectLobster | None" = None, light: bool = False) -> dict:
+    """Compare one system with its reference and write its files; return its summary row.
+
+    With `collect`, it also receives the tables of differences (``settings``,
+    ``times``, ``files``, ``lobsterin``, ``atoms``, ``fragments``,
+    ``bandcenters``, ``selections``, ``pairs``), the Jmol script items and
+    the run itself, for the window.
+
+    ``--reaction`` calls it once for each reactant, with the product as the system:
+    `product_run` is the product, already loaded, `map_file` the atom map of this
+    reactant, and `light` leaves out what has no meaning there (lobsterin keywords,
+    times, file sizes, Jmol scripts of this pair).
+    """
     ref, ref_label, fragments = ctx.run, ctx.label, ctx.fragments
     frag_atoms, plotc, plotc_atoms = ctx.frag_atoms, ctx.plotc, ctx.plotc_atoms
     ref_table, n_specs, ref_pairs = ctx.table, ctx.n_specs, ctx.pairs
     set_name, spec_name = ctx.set_name, ctx.spec_name
-    run = _load_diff_run(sys_dir, control, Path(structure), None, label)
-    map_file = next(
-        (f for f in (sys_dir / f"atommap_{ref_label}.dat", sys_dir / _ATOMMAP_NAME) if f.exists()),
-        None,
-    )
-    mapping = read_atom_map(map_file, ref.structure.symbols, run.structure.symbols)
+    # Same atoms as the reference: without a CoreSurfaceAtoms.dat of its own, the system uses the reference's.
+    ref_cs = ref._core_surface_file or (ref.lobster_dir / "CoreSurfaceAtoms.dat")
+    own_cs = (sys_dir / "CoreSurfaceAtoms.dat").exists() or sys_dir.suffix == ".zip"
+    run = product_run or _load_diff_run(
+        sys_dir, control, Path(structure),
+        Path(ref_cs) if not own_cs and Path(ref_cs).exists() else None, label)
+    if map_file is None:
+        map_file = next(
+            (f for f in (sys_dir / f"atommap_{ref_label}.dat", sys_dir / _ATOMMAP_NAME) if f.exists()),
+            None,
+        )
+    mapping = read_atom_map(map_file, ref.structure.symbols, run.structure.symbols,
+                            unlisted_by_number=not strict_map)
     to_ref = {s + 1: int(r) for s, r in enumerate(mapping) if r}
     to_sys = {r: s for s, r in to_ref.items()}
     sys_table = _diff_atom_table(run, plotc)
@@ -5740,6 +7308,8 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
     _write_dat(atoms, out / f"diff_{tag}_atoms.dat")
 
     row: dict = {"system": label, "n_atoms": n_sys, "n_unmatched": len(unmapped)}
+    bc_rows: list[dict] = []
+    sel_rows: list[dict] = []
 
     def frag_delta(atoms_sys: np.ndarray, col: str, mean: bool) -> tuple[int, float, float]:
         pairs = [(to_ref[int(a)], int(a)) for a in atoms_sys if int(a) in to_ref]
@@ -5773,10 +7343,18 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
         for k in plotc:
             n, a, b = frag_delta(plotc_atoms[k], f"bc{k}", True)
             row[f"dBC_{set_name(k)}"] = b - a
-            print(f" {set_name(k):<22}{n:>6}{a:>11.2f}{b:>10.2f}{b - a:>+9.2f}")
+            _, ac, bcn = frag_delta(plotc_atoms[k], f"cc{k}", True)
+            _, an, bn = frag_delta(plotc_atoms[k], f"ne{k}", True)
+            bc_rows.append({"k": k, "set": set_name(k), "atoms": n, "reference": a, "system": b, "delta": b - a,
+                            "reference_c": ac, "system_c": bcn, "delta_c": bcn - ac,
+                            "reference_n": an, "system_n": bn, "delta_n": bn - an})
+            print(f" {set_name(k):<22}{n:>6}{a:>11.2f}{b:>10.2f}{b - a:>+9.2f}"
+                  f"   conduction {ac:>8.2f}{bcn:>8.2f}{bcn - ac:>+8.2f}")
 
     # pairs
     pair_rows = []
+    contact_rows: list[dict] = []   # in the numbering of the system, for --reaction
+    ref_sym, sys_sym = ref.structure.symbols, run.structure.symbols
     if n_specs:
         print()
         print(" Contacts (-ICOHP / eV, bonding positive; system - reference)")
@@ -5792,6 +7370,12 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
         s_new = sum(sys_pairs[c][1] for c in new)
         s_lost = sum(ref_k[c][1] for c in lost)
         name = spec_name(k)
+        sel_rows.append({
+            "k": k, "selection": name, "common": len(common), "d_icohp": d_sum,
+            "d_icohp_pair": d_sum / len(common) if common else np.nan,
+            "d_icobi": float(np.nansum([sys_pairs[c][2] - ref_k[c][2] for c in common])),
+            "new": len(new), "icohp_new": s_new,
+            "lost": len(lost), "icohp_lost": s_lost})
         row[f"dICOHP_common_{name}"] = d_sum
         row[f"ICOHP_new_{name}"] = s_new
         row[f"ICOHP_lost_{name}"] = s_lost
@@ -5799,31 +7383,57 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
         print(f" {name:<24}{len(common):>7}{d_sum:>11.3f}{per_pair:>11.3f}"
               f"{len(new):>5}{s_new:>9.3f}{len(lost):>6}{s_lost:>10.3f}")
         for c in common:
+            contact_rows.append({
+                "k": k, "selection": name, "status": "common", "rank": c[2], "reactant": ref_label,
+                "atom1": f"{sys_sym[to_sys[c[0]] - 1]}{to_sys[c[0]]}", "atom2": f"{sys_sym[to_sys[c[1]] - 1]}{to_sys[c[1]]}",
+                "key": (min(to_sys[c[0]], to_sys[c[1]]), max(to_sys[c[0]], to_sys[c[1]]), c[2]),
+                "dist_ref": ref_k[c][0], "dist_sys": sys_pairs[c][0],
+                "icohp_ref": ref_k[c][1], "icohp_sys": sys_pairs[c][1],
+                "icobi_ref": ref_k[c][2], "icobi_sys": sys_pairs[c][2]})
             pair_rows.append((name, c[0], c[1], ref_k[c][0], sys_pairs[c][0],
-                              ref_k[c][1], sys_pairs[c][1], sys_pairs[c][1] - ref_k[c][1]))
+                              ref_k[c][1], sys_pairs[c][1], sys_pairs[c][1] - ref_k[c][1],
+                              ref_k[c][2], sys_pairs[c][2], sys_pairs[c][2] - ref_k[c][2]))
         for c in new:
+            contact_rows.append({
+                "k": k, "selection": name, "status": "new", "rank": c[3], "reactant": ref_label,
+                "atom1": f"{sys_sym[c[1] - 1]}{c[1]}", "atom2": f"{sys_sym[c[2] - 1]}{c[2]}",
+                "key": (c[1], c[2], c[3]),
+                "dist_ref": np.nan, "dist_sys": sys_pairs[c][0], "icohp_ref": np.nan, "icohp_sys": sys_pairs[c][1],
+                "icobi_ref": np.nan, "icobi_sys": sys_pairs[c][2]})
             pair_rows.append((name, c[1], c[2], np.nan, sys_pairs[c][0],
-                              np.nan, sys_pairs[c][1], np.nan))
+                              np.nan, sys_pairs[c][1], np.nan, np.nan, sys_pairs[c][2], np.nan))
         for c in lost:
+            contact_rows.append({
+                "k": k, "selection": name, "status": "lost", "rank": c[2], "reactant": ref_label,
+                "atom1": f"{ref_sym[c[0] - 1]}{c[0]}", "atom2": f"{ref_sym[c[1] - 1]}{c[1]}",
+                "key": (c[0], c[1], c[2]),
+                "dist_ref": ref_k[c][0], "dist_sys": np.nan, "icohp_ref": ref_k[c][1], "icohp_sys": np.nan,
+                "icobi_ref": ref_k[c][2], "icobi_sys": np.nan})
             pair_rows.append((name, c[0], c[1], ref_k[c][0], np.nan,
-                              ref_k[c][1], np.nan, np.nan))
+                              ref_k[c][1], np.nan, np.nan, ref_k[c][2], np.nan, np.nan))
+    pair_frame = pd.DataFrame(pair_rows, columns=[
+        "selection", "atom1", "atom2", "dist_ref", "dist_sys",
+        "-ICOHP_ref", "-ICOHP_sys", "delta", "ICOBI_ref", "ICOBI_sys", "delta_ICOBI"])
     if pair_rows:
-        _write_dat(pd.DataFrame(pair_rows, columns=[
-            "selection", "atom1", "atom2", "dist_ref", "dist_sys",
-            "mICOHP_ref", "mICOHP_sys", "delta"]).rename(
-            columns={"mICOHP_ref": "-ICOHP_ref", "mICOHP_sys": "-ICOHP_sys"}),
-            out / f"diff_{tag}_pairs.dat")
+        _write_dat(pair_frame, out / f"diff_{tag}_pairs.dat")
 
     # files and commands for Jmol, in the order of the system's atoms
-    print()
-    for line in _banner("jMol coupling (differences, system - reference)"):
-        print(line)
+    if not light:
+        print()
+        for line in _banner("jMol coupling (differences, system - reference)"):
+            print(line)
     jmol_items = [("Mulliken charge difference", f"dCHARGESM_{tag}.dat", "d_q_mull"),
                   ("Loewdin charge difference", f"dCHARGESL_{tag}.dat", "d_q_loew"),
                   ("Magnetic moment difference", f"dMAGMOM_{tag}.dat", "d_magmom")]
     for k in plotc:
         jmol_items.append((f"Band center difference ({set_name(k)})",
                            f"dBC{k:03d}_{tag}.dat", f"d_bc{k}"))
+    structure_copy = f"{tag}.xyz"
+    if light:
+        jmol_items = []
+    else:
+        _write_xyz(out / structure_copy, run.structure.symbols, run.structure.xyz, f"{label} ({sys_dir})")
+    spt_items: list[dict] = []
     for title, fname, col in jmol_items:
         values = atoms[col].to_numpy(dtype=float)
         if col.startswith("d_bc"):
@@ -5835,9 +7445,80 @@ def _diff_one(ctx: _RefContext, sys_dir: Path, label: str, tag: str, reaction,
             "\n".join(f"{0.0 if np.isnan(v) else v:.6f}" for v in values) + "\n"
         )
         bound = _symmetric_range(values)
-        for text in _jmol_section(title, fname, bound, -bound):
+        section = _jmol_section(title, fname, bound, -bound)
+        for text in section:
             print(text)
         print()
+        shown = _titled_xyz(out, structure_copy, Path(fname).stem, f"{title}, {label} ({sys_dir})")
+        lines = [f'load "{shown}";']
+        lines += [t.strip() for t in section if t.strip() and not t.strip().startswith("-")]
+        lines[1] = "# " + lines[1]
+        spt_name = "jmol_" + Path(fname).stem + ".spt"
+        (out / spt_name).write_text("\n".join(lines) + "\n")
+        spt_items.append({"key": Path(fname).stem, "title": f"{title}, {label}", "file": spt_name,
+                          "text": "\n".join(lines) + "\n"})
+    if spt_items:
+        print(f" Scripts for Jmol: cd {out}; jmol -s {spt_items[0]['file']}")
+
+    # tables of differences by property, times, sizes and lobsterin
+    sys_desc = atom_descriptor_table(run)
+    sys_props = _diff_properties(run, sys_desc, plotc)
+    mapped = np.array([to_ref.get(int(s), 0) for s in sys_props.index])
+    frame = pd.DataFrame({"atom": sys_props.index.to_numpy(),
+                          "symbol": list(run.structure.symbols), "atom_ref": mapped})
+    ref_props = ctx.props
+    families = {name: list(items) for name, items in DIFF_FAMILIES.items()}
+    for k in plotc:
+        families["Band centers"].append((f"bc{k}", f"Band center, {set_name(k)}", "eV vs E_F"))
+        families["Band centers"].append((f"cc{k}", f"Conduction band center, {set_name(k)}", "eV vs E_F"))
+        families["Band centers"].append((f"ne{k}", f"Electrons per atom, {set_name(k)}", "e"))
+    for items in families.values():
+        for key, _, _ in items:
+            if key not in sys_props.columns:
+                continue
+            ref_values = np.array([ref_props.at[r, key] if r else np.nan for r in mapped], dtype=float)
+            sys_values = sys_props[key].to_numpy(dtype=float)
+            if key[:2] in ("bc", "cc", "ne") and key[2:].isdigit():
+                keep = np.isin(frame["atom"].to_numpy(), plotc_atoms[int(key[2:])])
+                ref_values = np.where(keep, ref_values, np.nan)
+                sys_values = np.where(keep, sys_values, np.nan)
+            frame[f"{key}_ref"] = ref_values
+            frame[f"{key}_sys"] = sys_values
+            frame[f"{key}_d"] = sys_values - ref_values
+    frame.to_csv(out / f"diff_{tag}_properties.csv", index=False)
+
+    frag_rows = []
+    for k, _ in fragments:
+        atoms_k = [int(a) for a in frag_atoms[k] if int(a) in to_ref]
+        entry = {"fragment": set_name(k), "atoms": len(atoms_k)}
+        for key in ("q_mull", "q_loew", "q_pdos_smear", "q_pdos", "magmom_smear", "magmom"):
+            a = float(np.nansum([ref_props.at[to_ref[i], key] for i in atoms_k])) if atoms_k else np.nan
+            b = float(np.nansum([sys_props.at[i, key] for i in atoms_k])) if atoms_k else np.nan
+            entry[f"{key}_ref"], entry[f"{key}_sys"], entry[f"{key}_d"] = a, b, b - a
+        frag_rows.append(entry)
+
+    empty = pd.DataFrame()
+    tables = {
+        "settings": _settings_frame(ref, run),
+        "times": empty if light else _times_frame(ref, run),
+        "files": empty if light else _files_frame(ref, run),
+        "lobsterin": empty if light else diff_lobsterin(ref.lobster_dir, run.lobster_dir),
+        "properties": frame, "families": families, "fragments": pd.DataFrame(frag_rows),
+        "bandcenters": pd.DataFrame(bc_rows), "selections": pd.DataFrame(sel_rows),
+        "pairs": pair_frame,
+    }
+    for name in ("settings", "times", "files", "lobsterin", "fragments", "bandcenters",
+                 "selections", "pairs"):
+        if len(tables[name]):
+            tables[name].to_csv(out / f"diff_{tag}_{name}.csv", index=False)
+    if not light:
+        _print_diff_tables(tables, label, ref_label)
+    if collect is not None:
+        collect.update({"label": label, "tag": tag, "reference": ref_label, "run": run,
+                        "tables": tables, "jmol_items": spt_items, "dir": sys_dir,
+                        "n_matched": len(to_ref), "n_unmatched": len(unmapped),
+                        "atoms": atoms, "contacts": pd.DataFrame(contact_rows),
+                        "to_ref": to_ref, "ctx": ctx})
 
     # adsorption energy
     if energies is not None:
@@ -5880,6 +7561,7 @@ def run_diff(
     core_surface: str | Path | None = None,
     reactions_file: str | Path | None = None,
     output_dir: str | Path | None = None,
+    results: dict | None = None,
 ) -> int:
     """Compare systems with their reference.
 
@@ -5894,7 +7576,8 @@ def run_diff(
     reference. `atommap.dat` in a system folder, or `atommap_<reference>.dat`
     when a system has several references, matches its atoms with the
     reference. Differences are system minus reference, on matched atoms.
-    Files go to `output_dir`, the current directory by default.
+    Files go to the subfolder ``diff`` of `output_dir` (the current directory
+    by default).
 
     Written files, with ``<label>`` the name of the system folder (followed
     by ``_vs_<reference>`` if the same folder is compared with several
@@ -5920,14 +7603,19 @@ def run_diff(
         ``reactions.in`` for the adsorption energies when `targets` are
         folders; by default the one of the current directory, if any.
     output_dir : str or Path, optional
-        Where to write; the current directory by default.
+        Folder that receives the subfolder ``diff``; the current directory by default.
+    results : dict, optional
+        Filled with what the window shows: ``out`` (the diff folder),
+        ``reference`` (the `_RefContext` of the first reference) and
+        ``systems`` (one dict per compared system: its tables of differences,
+        its Jmol script items and its run).
 
     Returns
     -------
     int
         0 on success, 1 on a reported error.
     """
-    out = Path(output_dir) if output_dir is not None else Path.cwd()
+    out = (Path(output_dir) if output_dir is not None else Path.cwd()) / "diff"
     try:
         targets = [Path(t) for t in targets]
         energies = None
@@ -5960,11 +7648,37 @@ def run_diff(
         if not jobs:
             raise ValueError("no system to compare")
 
+        # The calculations must be complete, before anything is written.
+        unusable = []
+        seen: set[Path] = set()
+        for sys_dir, ref_dir, _ in jobs:
+            if ref_dir is None:
+                continue
+            for folder in (ref_dir, sys_dir):
+                if folder.resolve() not in seen:
+                    seen.add(folder.resolve())
+                    unusable += [f"{folder}: {text}" for text in check_lobster_complete(folder, structure)]
+        if unusable:
+            print(f"{color.RED}Incomplete calculations, nothing was written:{color.OFF}")
+            for text in unusable:
+                print(f"  {text}")
+            return 1
+
+        # Only the control file of the reference is used, for all the systems: the
+        # selectLOBSTER.in of the other folders are neither read nor changed.
         first_ref = next((j[1] for j in jobs if j[1] is not None), None)
         control = Path(control)
-        if not control.exists() and first_ref is not None and (first_ref / control).exists():
+        if first_ref is not None and (first_ref / control).exists():
             control = first_ref / control
+        elif not control.exists():
+            raise ValueError(f"control file {control} not found in the reference folder or here")
         control = control.resolve()
+        others = [j[0] for j in jobs if j[1] is not None and (j[0] / control.name).exists()
+                  and (j[0] / control.name).resolve() != control]
+        if others:
+            print(f"Note: the {control.name} of the reference is used for every system; "
+                  f"the one of {', '.join(d.name for d in others)} is ignored.")
+        out.mkdir(parents=True, exist_ok=True)
 
         counts: dict[str, int] = {}
         for sys_dir, _, _ in jobs:
@@ -5983,19 +7697,1011 @@ def run_diff(
             tag = _safe_name(label)
             if counts[sys_dir.name] > 1:
                 tag += "_vs_" + _safe_name(ctx.label)
+            collected: dict = {}
             summary_rows.append(
                 _diff_one(ctx, sys_dir, label, tag, reaction, energies, control,
-                          Path(structure), out)
+                          Path(structure), out, collected)
             )
+            if results is not None:
+                results.setdefault("systems", []).append(collected)
+                results.setdefault("reference", ctx)
 
         pd.DataFrame(summary_rows).to_csv(out / "diff_summary.csv", index=False)
+        if results is not None:
+            results["out"] = out
+            results["summary"] = pd.DataFrame(summary_rows)
         print()
-        print(f"Files written to {out}: diff_summary.csv and, for each system, "
-              f"diff_<system>_atoms.dat, diff_<system>_pairs.dat and the d*_<system>.dat files for Jmol.")
+        print(f"Files written to {out}: diff_summary.csv and, for each system, the "
+              f"diff_<system>_*.csv tables, diff_<system>_atoms.dat, diff_<system>_pairs.dat, "
+              f"the d*_<system>.dat files, the structure <system>.xyz and the jmol_*.spt scripts.")
     except (OSError, ValueError, ImportError, zipfile.BadZipFile) as exc:
         print(f"error: {exc}")
         return 1
     return 0
+
+
+# ---------------------------------------------------------------------------
+# --reaction: reactants -> product, energy balance and differences product - reactants
+# ---------------------------------------------------------------------------
+
+REACTION_FILE_NAME = "lobster-reaction.in"
+REACTION_DIR_NAME = "reaction"
+
+
+@dataclass
+class ReactionFile:
+    """Content of a ``lobster-reaction.in`` file.
+
+    Attributes
+    ----------
+    species : dict
+        Name of a species mapped to its LOBSTER folder, as written in the file
+        (relative to the file).
+    reactions : list of tuple
+        ``(reactants, products, text, line)`` for each reaction; `reactants` and
+        `products` are lists of ``(coefficient, species)``.
+    base : pathlib.Path
+        Directory of the file: relative folders, the atom maps and the control file
+        are looked for there.
+    maps : dict
+        Lines ``map <species> <product atoms> <atoms of the species>`` of the file,
+        grouped by species: the atom maps written in the reaction file itself.
+    labels : dict
+        Display names given between double quotes after the folder of a species
+        (``Ads  folder  "Ethanoate* + H*"``); the equation is shown with them.
+    broken_limits : dict
+        Distances (A) beyond which a broken contact is not drawn in the Jmol scripts of the
+        bonds, from the lines ``broken_distance_<kind>`` (kinds in `BROKEN_DISTANCES`:
+        ``covalent``, ``metalloid``, ``metal_ligand``, ``metal``); a missing kind keeps its default.
+    """
+
+    species: dict[str, str]
+    reactions: list[tuple[list[tuple[float, str]], list[tuple[float, str]], str, int]]
+    base: Path
+    maps: dict[str, list[str]] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+    broken_limits: dict[str, float] = field(default_factory=dict)
+
+
+def _parse_reaction_side(text: str, species: dict[str, str]) -> list[tuple[float, str]]:
+    """Terms of one side of a reaction: ``Ru13 + 2 Acid`` gives ``[(1, 'Ru13'), (2, 'Acid')]``."""
+    terms: list[tuple[float, str]] = []
+    for piece in text.split("+"):
+        term = piece.strip()
+        if not term:
+            raise ValueError(f"empty term in {text!r}")
+        if term in species:
+            terms.append((1.0, term))
+            continue
+        m = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)\s*\*?\s*(\S.*)", term)
+        if m is None or m.group(2).strip() not in species:
+            raise ValueError(f"unknown species {term!r}; declare it as 'name  folder'")
+        terms.append((float(m.group(1)), m.group(2).strip()))
+    return terms
+
+
+def read_reaction_file(path: str | Path) -> ReactionFile:
+    """Read ``lobster-reaction.in``.
+
+    A line with two words declares a species, ``name  folder``: a LOBSTER
+    calculation whose OUTCAR gives the energy. A third item between double quotes
+    is a name for the display, ``Ads  folder  "Ethanoate* + H*"``; the short name
+    is still the one of the reactions, the maps and the files. A line with ``->`` is a
+    reaction, ``Ru13 + Acid -> Ads``; coefficients are written before the name
+    (``2 Acid``). The first product is the one that is analysed, and each reactant
+    is compared with it. Comments start with ``!`` or ``#``. A line
+    ``map Acid 14-21 ; 1-8`` gives the atom map of a reactant (atoms of the product,
+    then atoms of the reactant, ``-`` for none), in place of ``atommap_Acid.dat``.
+    The lines ``broken_distance_covalent 2.0``, ``broken_distance_metalloid 2.8``,
+    ``broken_distance_metal_ligand 3.0`` and ``broken_distance_metal 3.5`` (A) set how far
+    apart the atoms of a broken contact may be in the product for it to be drawn in the
+    Jmol scripts of the bonds, by kind of contact.
+
+    Raises
+    ------
+    ValueError
+        If a line is malformed or a species is not declared.
+    """
+    path = Path(path)
+    species: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    maps: dict[str, list[str]] = {}
+    map_lines: list[tuple[str, int]] = []
+    pending: list[tuple[str, int]] = []
+    limits: dict[str, float] = {}
+    for number, raw in enumerate(_read_lines(path), start=1):
+        line = _strip_comment(raw)
+        if not line:
+            continue
+        head = line.split()
+        if head[0].lower().startswith("broken_distance_"):
+            kind = head[0].lower()[len("broken_distance_"):]
+            if kind not in BROKEN_DISTANCES:
+                raise ValueError(f"{path.name}, line {number}: unknown keyword {head[0]!r}; expected "
+                                 + ", ".join("broken_distance_" + k for k in BROKEN_DISTANCES))
+            try:
+                value = float(head[1])
+                if len(head) != 2 or value <= 0:
+                    raise ValueError
+            except (ValueError, IndexError):
+                raise ValueError(f"{path.name}, line {number}: expected '{head[0].lower()}  distance in A' "
+                                 f"(a positive number), got {line!r}") from None
+            limits[kind] = value
+            continue
+        if line.split()[0].lower() == "map":
+            if len(line.split(None, 2)) < 3 or len(_split_map_columns(line.split(None, 2)[2])) != 2:
+                raise ValueError(f"{path.name}, line {number}: expected 'map  species  "
+                                 f"product-atoms ; species-atoms', got {line!r}")
+            map_lines.append((line, number))
+            continue
+        if "->" in line or "=>" in line or "\u2192" in line:
+            pending.append((line, number))
+            continue
+        quoted = re.fullmatch(r'(\S+)\s+(\S+)\s+"([^"]*)"', line)
+        tokens = [quoted.group(1), quoted.group(2)] if quoted else line.split()
+        if len(tokens) != 2:
+            raise ValueError(f"{path.name}, line {number}: expected 'name  folder' "
+                             f"or a reaction with '->', got {line!r}")
+        if quoted and quoted.group(3).strip():
+            labels[tokens[0]] = quoted.group(3).strip()
+        try:
+            float(tokens[1])
+        except ValueError:
+            pass
+        else:
+            raise ValueError(f"{path.name}, line {number}: {tokens[0]} must be a LOBSTER folder, "
+                             "not an energy: the analysis needs the calculation")
+        species[tokens[0]] = tokens[1]
+    for line, number in map_lines:
+        _, name, columns = line.split(None, 2)
+        if name not in species:
+            raise ValueError(f"{path.name}, line {number}: unknown species {name!r} in a map line")
+        maps.setdefault(name, []).append("  ".join(_split_map_columns(columns)))
+    reactions = []
+    for line, number in pending:
+        left, right = re.split(r"->|=>|\u2192", line, maxsplit=1)
+        try:
+            reactions.append((_parse_reaction_side(left, species), _parse_reaction_side(right, species),
+                              line, number))
+        except ValueError as exc:
+            raise ValueError(f"{path.name}, line {number}: {exc}") from exc
+    return ReactionFile(species=species, reactions=reactions, base=path.parent.absolute(), maps=maps, labels=labels,
+                        broken_limits=limits)
+
+
+def _species_folder(spec: ReactionFile, name: str) -> Path:
+    """LOBSTER folder of a species."""
+    return spec.base / spec.species[name]
+
+
+def integration_diagnostic(run: "SelectLobster", name: str) -> dict:
+    """One-line check of the pDOS integration of a calculation, for the reaction tab.
+
+    Returns
+    -------
+    dict
+        ``species``, ``mode`` (``auto``, ``lobster`` or ``value``), ``offset`` (eV),
+        ``n_electrons`` (integrated pDOS with the offset), ``n_vasp`` (electrons of
+        the OUTCAR, NaN without it), ``deviation`` (percent), ``mae`` (mean absolute
+        difference between the pDOS populations and the Mulliken populations of
+        LOBSTER, NaN when the offset was not optimised), ``spilling`` (absolute
+        charge spilling of LOBSTER in percent, NaN if unknown) and ``status``
+        (``ok`` or the list of what to check).
+    """
+    total = run.pdos_profiles["total"].attrs["band_metrics"]
+    polarized = run.cohp_header.n_spin == 2
+    n_int = total["alpha"]["integrated_dos_smearing"] + (total["beta"]["integrated_dos_smearing"] if polarized else 0.0)
+    n_vasp = float(run.outcar_electron_count[0]) if run.outcar_electron_count is not None else float("nan")
+    deviation = 100.0 * (n_int - n_vasp) / n_vasp if n_vasp == n_vasp and n_vasp else float("nan")
+    g = run.gaussian_opt if isinstance(run.gaussian_opt, dict) and "x" in run.gaussian_opt else None
+    spilling = read_lobster_spilling(run.lobster_dir)
+    spill = float(spilling[0][1]) if spilling else float("nan")
+    notes = []
+    if run.gaussian_mode == "auto" and g is None:
+        notes.append("offset not optimised")
+    if g is not None and not g.get("converged", True):
+        notes.append("offset without plateau")
+    if deviation == deviation and abs(deviation) > 1.0:
+        notes.append("electrons %+.1f %% from VASP" % deviation)
+    if spill == spill and spill > 1.5:
+        notes.append("LOBSTER charge spilling %.1f %% (above 1.5 %%, projection quality)" % spill)
+    return {"species": name, "mode": run.gaussian_mode, "offset": float(run.control.gaussian_width),
+            "n_electrons": float(n_int), "n_vasp": n_vasp, "deviation": deviation,
+            "mae": float(g["mae"]) if g is not None and g.get("mae") is not None else float("nan"),
+            "spilling": spill, "status": "ok" if not notes else "; ".join(notes)}
+
+
+def _relative_folder(folder: Path, base: Path) -> str:
+    """Folder written relative to the reaction file, ``./LOBSTER-Ads``; absolute if it is far away."""
+    try:
+        rel = os.path.relpath(folder, base)
+    except ValueError:
+        return str(folder)
+    if rel.startswith(".."):
+        return rel if rel.count("..") <= 2 else str(folder)
+    return "./" + rel
+
+
+def reaction_energy(spec: ReactionFile, reactants: list[tuple[float, str]],
+                    products: list[tuple[float, str]]) -> dict:
+    """Energy balance of a reaction: products minus reactants.
+
+    Returns
+    -------
+    dict
+        ``table`` (DataFrame: species, role, coefficient, folder, energy / eV),
+        ``e_ev`` and ``e_kcal`` (kcal.mol-1), ``warnings`` (ENCUT or GGA that differ
+        among the OUTCARs) and ``equation``.
+    """
+    rows = []
+    encuts: set = set()
+    ggas: set = set()
+    total = 0.0
+    for role, terms, sign in (("reactant", reactants, -1.0), ("product", products, +1.0)):
+        for coef, name in terms:
+            folder = _species_folder(spec, name)
+            energy, encut, gga = read_outcar_energy(_find_lobster_file(folder, "OUTCAR"))
+            source = _relative_folder(folder, spec.base)
+            if encut is not None:
+                encuts.add(encut)
+            if gga is not None:
+                ggas.add(gga)
+            total += sign * coef * energy
+            rows.append({"species": spec.labels.get(name, name), "role": role, "coefficient": coef,
+                         "energy": energy, "source": source})
+    warnings_out = []
+    if len(encuts) > 1:
+        warnings_out.append(f"ENCUT differs among the OUTCARs involved: {sorted(encuts)}")
+    if len(ggas) > 1:
+        warnings_out.append(f"GGA differs among the OUTCARs involved: {sorted(ggas)}")
+
+    def side(terms: list[tuple[float, str]]) -> str:
+        return " + ".join((f"{c:g} " if c != 1 else "") + spec.labels.get(n, n) for c, n in terms)
+
+    return {"table": pd.DataFrame(rows), "e_ev": total, "e_kcal": ev_to_kcal_per_mol(total),
+            "warnings": warnings_out, "equation": f"{side(reactants)} -> {side(products)}"}
+
+
+_REACTION_KEYS = [("q_mull", "Mulliken, LOBSTER", "e"), ("q_loew", "Loewdin, LOBSTER", "e"),
+                  ("q_pdos_smear", "pDOS, with smearing", "e"),
+                  ("magmom_smear", "Magnetic moment, with smearing", "muB")]
+
+
+def _set_title(run: "SelectLobster", k: int) -> str:
+    """Legend of the pDOS set `k` of the control file, or ``set k``."""
+    return run.control.pdos_specs[k - 1].legend or f"set {k}"
+
+
+def _fragment_owner(prun: "SelectLobster", to_product: dict | None = None) -> tuple[list[str], dict[int, int], str]:
+    """Fragments of the product used by the bonding tables.
+
+    The fragments are the ``PDOSADD`` lines of the control file of the product. When the
+    product has none, they are the reactants: each atom of the product goes to the
+    reactant whose atom map points to it, and the atoms that no map reaches stay in
+    ``other``.
+
+    Parameters
+    ----------
+    prun : SelectLobster
+        The calculation of the product.
+    to_product : dict, optional
+        ``{reactant name: {reactant atom: product atom}}``.
+
+    Returns
+    -------
+    names : list of str
+        Names of the fragments (without ``other`` and ``no counterpart``).
+    owner : dict
+        ``{atom of the product: index in names}``.
+    source : str
+        ``"pdosadd"``, ``"reactants"`` or ``"none"``.
+    """
+    specs = prun.control.pdos_specs
+    add_specs = [(k, sp) for k, sp in enumerate(specs, start=1) if sp.add_refs is not None]
+    names: list[str] = []
+    owner: dict[int, int] = {}
+    if add_specs:
+        for order, (k, sp) in enumerate(add_specs):
+            names.append(sp.legend or f"set {k}")
+            for atom in sp.atom_indices(prun.core_surface, specs, prun.structure.symbols):
+                owner.setdefault(int(atom), order)
+        return names, owner, "pdosadd"
+    if to_product:
+        for order, (name, mapping) in enumerate(to_product.items()):
+            names.append(str(name))
+            for atom in mapping.values():
+                owner.setdefault(int(atom), order)
+        return names, owner, "reactants"
+    return names, owner, "none"
+
+
+def _fragment_bond_changes(prun: "SelectLobster", pairs: pd.DataFrame, to_product: dict,
+                           tol: float = 0.01) -> pd.DataFrame:
+    """Change of the bonding inside (intra) and between (inter) the fragments of the product.
+
+    The fragments are the ``PDOSADD`` lines of the product, or the reactants when the
+    product has none (see `_fragment_owner`).
+
+    Each contact of `pairs` is assigned to the fragments that hold its two atoms
+    (numbers of the product; a broken contact is translated from its reactant, and
+    falls in ``no counterpart`` when one atom has none). A bond that exists in a
+    reactant and in the product is strengthened when -ICOHP grows by more than `tol`
+    (eV), weakened when it drops by more, unchanged otherwise. A contact that two
+    cohpGenerator lines select is counted once.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per couple of fragments (``a`` = ``b`` is the internal bonding) with
+        the numbers of common, strengthened, weakened and unchanged bonds, the sums of
+        the differences of -ICOHP (eV) and ICOBI of the common bonds, the formed and
+        broken contacts, the net balance ``net_icohp`` and a ``trend`` label.
+    """
+    names, owner, _source = _fragment_owner(prun, to_product)
+    if pairs is None or not len(pairs) or not names:
+        return pd.DataFrame()
+    names = names + ["other", "no counterpart"]
+    other, nocp = len(names) - 2, len(names) - 1
+
+    def number(label: str) -> int:
+        return int(re.search(r"(\d+)", label).group(1))
+
+    sums: dict[tuple[int, int], dict] = {}
+    seen: set[tuple] = set()
+    for _, r in pairs.iterrows():
+        a, b = number(r["atom1"]), number(r["atom2"])
+        if r["status"] == "broken":
+            mapping = to_product.get(r["reactant"], {})
+            a, b = mapping.get(number(str(r["atom1"]).split(" (")[0])), mapping.get(number(str(r["atom2"]).split(" (")[0]))
+        ident = (r["status"], r["reactant"], r["atom1"], r["atom2"], round(float(r["dist_ref"]), 4),
+                 round(float(r["dist_sys"]), 4))
+        if ident in seen:
+            continue
+        seen.add(ident)
+        fa = nocp if not a else owner.get(int(a), other)
+        fb = nocp if not b else owner.get(int(b), other)
+        cell = sums.setdefault((min(fa, fb), max(fa, fb)), dict(
+            common=0, strengthened=0, weakened=0, unchanged=0, d_icohp=0.0, d_icobi=0.0,
+            formed=0, icohp_formed=0.0, icobi_formed=0.0, broken=0, icohp_broken=0.0, icobi_broken=0.0))
+        if r["status"] == "common":
+            d = float(r["d_icohp"])
+            cell["common"] += 1
+            cell["strengthened" if d > tol else "weakened" if d < -tol else "unchanged"] += 1
+            cell["d_icohp"] += d
+            cell["d_icobi"] += float(np.nan_to_num(r["d_icobi"]))
+        elif r["status"] == "formed":
+            cell["formed"] += 1
+            cell["icohp_formed"] += float(r["icohp_sys"])
+            cell["icobi_formed"] += float(np.nan_to_num(r["icobi_sys"]))
+        elif r["status"] == "broken":
+            cell["broken"] += 1
+            cell["icohp_broken"] += float(r["icohp_ref"])
+            cell["icobi_broken"] += float(np.nan_to_num(r["icobi_ref"]))
+    rows = []
+    for (a, b), c in sorted(sums.items()):
+        net = c["d_icohp"] + c["icohp_formed"] - c["icohp_broken"]
+        trend = "strengthened" if net > tol else "weakened" if net < -tol else "unchanged"
+        rows.append({"a": names[a], "b": names[b], **c, "net_icohp": net,
+                     "net_icobi": c["d_icobi"] + c["icobi_formed"] - c["icobi_broken"], "trend": trend})
+    return pd.DataFrame(rows)
+
+
+def fragment_diagnostic(prun: "SelectLobster", to_product: dict | None = None) -> dict:
+    """Check that the ``PDOSADD`` fragments of the product are a clean partition of its atoms.
+
+    The fragments of the bonding tables are the legends of the ``pdosadd`` lines of the
+    control file of the product. A fragment can be empty (its selection matches no atom),
+    two fragments can share an atom (the first one in the file keeps it), and atoms that
+    are in no fragment form the fragment ``other``.
+
+    Returns
+    -------
+    dict
+        ``warnings`` (list of str: empty or overlapping fragments), ``info`` (list of
+        str: atoms left in ``other``) and ``n_fragments``.
+    """
+    specs = prun.control.pdos_specs
+    add_specs = [(k, sp) for k, sp in enumerate(specs, start=1) if sp.add_refs is not None]
+    out = {"warnings": [], "info": [], "n_fragments": len(add_specs)}
+    if not add_specs:
+        if to_product:
+            names, owner, _ = _fragment_owner(prun, to_product)
+            out["n_fragments"] = len(names)
+            out["info"].append("No pdosadd line in the product: the fragments are the reactants ("
+                               + ", ".join(names) + ").")
+            rest = sorted(set(range(1, prun.structure.n_atoms + 1)) - set(owner))
+            if rest:
+                shown = ", ".join(str(n) for n in rest[:8]) + (f", ... ({len(rest)} in all)" if len(rest) > 8 else "")
+                out["info"].append(f"{len(rest)} atoms of the product have no counterpart in any reactant "
+                                   f"({shown}): they form the fragment other.")
+        return out
+    members: list[tuple[str, set]] = []
+    for k, sp in add_specs:
+        atoms = {int(a) for a in sp.atom_indices(prun.core_surface, specs, prun.structure.symbols)}
+        members.append((sp.legend or f"set {k}", atoms))
+    for name, atoms in members:
+        if not atoms:
+            out["warnings"].append(f"The fragment {name} holds no atom: check its pdos lines.")
+
+    def listing(numbers: list[int]) -> str:
+        shown = ", ".join(str(n) for n in numbers[:8])
+        return shown + (f", ... ({len(numbers)} in all)" if len(numbers) > 8 else "")
+
+    # A fragment that holds exactly the atoms of all the others is a check of the total (for example
+    # "Check Total"): it is not a fragment of the partition, so its overlaps are no problem.
+    checks = set()
+    for j, (name, atoms) in enumerate(members):
+        others = set().union(*(a for i, (_, a) in enumerate(members) if i != j)) if len(members) > 1 else set()
+        if atoms and others and atoms == others:
+            checks.add(j)
+            out["info"].append(f"The fragment {name} holds the atoms of all the other fragments: it is taken as a check "
+                               f"of the total, and the atoms are given to the other fragments.")
+    for i in range(len(members)):
+        for j in range(i + 1, len(members)):
+            if i in checks or j in checks:
+                continue
+            common = sorted(members[i][1] & members[j][1])
+            if common:
+                out["warnings"].append(
+                    f"The fragments {members[i][0]} and {members[j][0]} share the atoms {listing(common)}: "
+                    f"{members[i][0]} keeps them, because it comes first in the control file.")
+    covered = set().union(*(a for _, a in members))
+    rest = sorted(set(range(1, prun.structure.n_atoms + 1)) - covered)
+    if rest:
+        out["info"].append(f"{len(rest)} of the {prun.structure.n_atoms} atoms of the product are in no pdosadd "
+                           f"fragment ({listing(rest)}): they form the fragment other.")
+    return out
+
+
+def _combine_reaction(prun: "SelectLobster", collected: list[dict]) -> dict:
+    """Merge the comparisons of the product with each reactant.
+
+    Each atom of the product belongs to at most one reactant (through its atom
+    map), so a property has one reference value and one difference per atom. The
+    contacts that are absent from all the reactants are the formed bonds.
+    """
+    first = collected[0]
+    ctx = first["ctx"]
+    frames = [d["tables"]["properties"] for d in collected]
+    props = frames[0][["atom", "symbol"]].copy()
+    props["atom_ref"] = 0
+    props["reactant"] = ""
+    todo = props["reactant"] == ""
+    for d, frame in zip(collected, frames):
+        mine = (frame["atom_ref"].to_numpy() > 0) & (props["reactant"] == "").to_numpy()
+        for col in frame.columns:
+            if col in ("atom", "symbol", "atom_ref"):
+                continue
+            if col not in props.columns:
+                props[col] = np.nan
+            props.loc[mine, col] = frame.loc[mine, col].to_numpy()
+        props.loc[mine, "atom_ref"] = frame.loc[mine, "atom_ref"].to_numpy()
+        props.loc[mine, "reactant"] = d["reference"]
+    del todo
+    families = first["tables"]["families"]
+
+    # fragments: sums of the differences over the atoms that have a counterpart
+    specs = prun.control.pdos_specs
+    frag_rows = []
+    for k, _ in ctx.fragments:
+        atoms = [int(a) for a in specs[k - 1].atom_indices(prun.core_surface, specs, prun.structure.symbols)]
+        sel = props[props["atom"].isin(atoms)]
+        matched = sel[sel["atom_ref"] > 0]
+        entry = {"fragment": _set_title(prun, k), "atoms": len(atoms), "matched": len(matched),
+                 "reactants": ", ".join(sorted(set(matched["reactant"])))}
+        for key, _, _ in _REACTION_KEYS:
+            if f"{key}_d" not in matched.columns or not len(matched):
+                for suffix in ("ref", "sys", "d"):
+                    entry[f"{key}_{suffix}"] = np.nan
+                continue
+            entry[f"{key}_ref"] = float(np.nansum(matched[f"{key}_ref"]))
+            entry[f"{key}_sys"] = float(np.nansum(matched[f"{key}_sys"]))
+            entry[f"{key}_d"] = entry[f"{key}_sys"] - entry[f"{key}_ref"]
+        frag_rows.append(entry)
+    everything = props[props["atom_ref"] > 0]
+    total = {"fragment": "All matched atoms", "atoms": len(props), "matched": len(everything),
+             "reactants": ", ".join(sorted(set(everything["reactant"])))}
+    for key, _, _ in _REACTION_KEYS:
+        total[f"{key}_ref"] = float(np.nansum(everything[f"{key}_ref"])) if len(everything) else np.nan
+        total[f"{key}_sys"] = float(np.nansum(everything[f"{key}_sys"])) if len(everything) else np.nan
+        total[f"{key}_d"] = total[f"{key}_sys"] - total[f"{key}_ref"]
+    fragments = pd.DataFrame(frag_rows + [total])
+
+    # band centers of the sets: the reactant that holds the atoms of the set
+    bc_rows = []
+    for k in ctx.plotc:
+        for d in collected:
+            bc = d["tables"]["bandcenters"]
+            hit = bc[(bc["k"] == k) & (bc["atoms"] > 0)]
+            if len(hit):
+                r = hit.iloc[0]
+                bc_rows.append({"k": k, "set": _set_title(prun, k), "atoms": int(r["atoms"]), "reactant": d["reference"],
+                                "reference": r["reference"], "system": r["system"], "delta": r["delta"],
+                                "reference_c": r.get("reference_c", np.nan), "system_c": r.get("system_c", np.nan),
+                                "delta_c": r.get("delta_c", np.nan), "reference_n": r.get("reference_n", np.nan),
+                                "system_n": r.get("system_n", np.nan), "delta_n": r.get("delta_n", np.nan)})
+                break
+    bandcenters = pd.DataFrame(bc_rows)
+
+    # contacts: common ones, broken ones (lost) and formed ones (new for every reactant)
+    contacts = pd.concat([d["contacts"] for d in collected if len(d["contacts"])], ignore_index=True) \
+        if any(len(d["contacts"]) for d in collected) else pd.DataFrame()
+    selections = pd.DataFrame()
+    pair_list = pd.DataFrame()
+    if len(contacts):
+        contacts["kid"] = [f"{k}|{key[0]}|{key[1]}|{key[2]}" for k, key in zip(contacts["k"], contacts["key"])]
+        new = contacts[contacts["status"] == "new"]
+        counts = new.groupby("kid").size()
+        formed_ids = set(counts[counts == len(collected)].index)
+        formed = new[new["kid"].isin(formed_ids)].drop_duplicates("kid").copy()
+        formed["status"] = "formed"
+        formed["reactant"] = "-"
+        common = contacts[contacts["status"] == "common"].copy()
+        broken = contacts[contacts["status"] == "lost"].copy()
+        broken["status"] = "broken"
+        broken["atom1"] = broken["atom1"] + " (" + broken["reactant"] + ")"
+        broken["atom2"] = broken["atom2"] + " (" + broken["reactant"] + ")"
+        pair_list = pd.concat([common, formed, broken], ignore_index=True)
+        pair_list["d_icohp"] = pair_list["icohp_sys"] - pair_list["icohp_ref"]
+        pair_list["d_icobi"] = pair_list["icobi_sys"] - pair_list["icobi_ref"]
+        pair_list["pair"] = pair_list["atom1"] + " - " + pair_list["atom2"]
+        rows = []
+        for k, grp in pair_list.groupby("k", sort=True):
+            com, frm, brk = (grp[grp["status"] == s] for s in ("common", "formed", "broken"))
+            rows.append({
+                "k": k, "selection": grp["selection"].iloc[0], "common": len(com),
+                "d_icohp": float(com["d_icohp"].sum()), "d_icobi": float(np.nansum(com["d_icobi"])),
+                "formed": len(frm), "icohp_formed": float(frm["icohp_sys"].sum()),
+                "icobi_formed": float(np.nansum(frm["icobi_sys"])),
+                "broken": len(brk), "icohp_broken": float(brk["icohp_ref"].sum()),
+                "icobi_broken": float(np.nansum(brk["icobi_ref"]))})
+            rows[-1]["net_icohp"] = rows[-1]["d_icohp"] + rows[-1]["icohp_formed"] - rows[-1]["icohp_broken"]
+            rows[-1]["net_icobi"] = rows[-1]["d_icobi"] + rows[-1]["icobi_formed"] - rows[-1]["icobi_broken"]
+        selections = pd.DataFrame(rows)
+    to_prod = {d["reference"]: {r: s for s, r in d["to_ref"].items()} for d in collected}
+    return {"properties": props, "families": families, "fragments": fragments, "bandcenters": bandcenters,
+            "selections": selections, "pairs": pair_list,
+            "fragment_notes": fragment_diagnostic(prun, to_prod),
+            "fragment_bonds": _fragment_bond_changes(prun, pair_list, to_prod),
+            "to_product": to_prod,
+            "n_unmatched": int((props["atom_ref"] == 0).sum())}
+
+
+def _write_reaction_jmol(out: Path, tag: str, label: str, prun: "SelectLobster", combined: dict,
+                         plotc: list[int], set_name, plotc_atoms: dict,
+                         broken_limits: dict[str, float] | None = None) -> list[dict]:
+    """Files of the differences, one value per atom of the product, and their Jmol scripts."""
+    props = combined["properties"]
+    items = [("Mulliken charge difference", f"dCHARGESM_{tag}.dat", "q_mull_d"),
+             ("Loewdin charge difference", f"dCHARGESL_{tag}.dat", "q_loew_d"),
+             ("Magnetic moment difference", f"dMAGMOM_{tag}.dat", "magmom_smear_d"),
+             ("Oxidation score difference", f"dOX_{tag}.dat", "ox_d")]
+    for k in plotc:
+        items.append((f"Band center difference ({set_name(k)})", f"dBC{k:03d}_{tag}.dat", f"bc{k}_d"))
+    structure_copy = f"{tag}.xyz"
+    _write_xyz(out / structure_copy, prun.structure.symbols, prun.structure.xyz, f"{label} (product)")
+    spt_items: list[dict] = []
+    for title, fname, col in items:
+        if col not in props.columns:
+            continue
+        values = props[col].to_numpy(dtype=float)
+        if np.isnan(values).all():
+            continue
+        (out / fname).write_text("\n".join(f"{0.0 if np.isnan(v) else v:.6f}" for v in values) + "\n")
+        bound = _symmetric_range(values)
+        ox = col == "ox_d"
+        section = _jmol_section(title, fname, bound, -bound, decimals=1 if ox else 2, bold=ox,
+                                label_color="black" if ox else None)
+        shown = _titled_xyz(out, structure_copy, Path(fname).stem, f"{label} (product): {title}")
+        lines = [f'load "{shown}";']
+        lines += [t.strip() for t in section if t.strip() and not t.strip().startswith("-")]
+        lines[1] = "# " + lines[1]
+        spt_name = "jmol_" + Path(fname).stem + ".spt"
+        text = "\n".join(lines) + "\n"
+        (out / spt_name).write_text(text)
+        spt_items.append({"key": Path(fname).stem, "title": f"{title}, {label} - reactants", "file": spt_name,
+                          "text": text, "diff": True})
+    xyz = np.asarray(prun.structure.xyz, dtype=float)
+    for quantity, tol, key, name in (("icobi", 0.005, "bondorder", "ICOBI"), ("icohp", 0.01, "bondstrength", "-ICOHP")):
+        shown = _titled_xyz(out, structure_copy, f"{key}_{tag}",
+                            f"{label} (product): change of {name}, bonds strengthened, weakened, formed and broken")
+        script = _reaction_strength_script(combined, shown, tol=tol, xyz=xyz, symbols=list(prun.structure.symbols),
+                                           quantity=quantity, broken_limits=broken_limits)
+        if script is None:
+            continue
+        spt_name = f"jmol_{key}_{tag}.spt"
+        (out / spt_name).write_text(script)
+        spt_items.insert(0, {"key": f"{key}_{tag}",
+                             "title": f"Bonds strengthened, weakened, formed and broken ({name}), {label} - reactants",
+                             "file": spt_name, "text": script, "diff": True})
+    return spt_items
+
+
+def _reaction_strength_script(combined: dict, structure_copy: str, tol: float = 0.01,
+                              xyz: np.ndarray | None = None, symbols: list[str] | None = None,
+                              quantity: str = "icohp",
+                              broken_limits: dict[str, float] | None = None) -> str | None:
+    """Jmol script that colours the bonds of the product by the change of -ICOHP (or of ICOBI).
+
+    `quantity` is ``"icohp"`` (change of -ICOHP, eV) or ``"icobi"`` (change of the bond
+    order ICOBI); `broken_limits` maps keys of `BROKEN_DISTANCES` to distances in A (those
+    that are missing keep the defaults).
+
+    Only the bonds that exist in a reactant and in the product are drawn: blue
+    when the bond is strengthened, orange when it is weakened (the shade follows
+    the size of the change, on a scale symmetric around zero), thin grey when it
+    is unchanged. The contacts that are formed in the product are drawn on top in green,
+    and those that were broken (translated into the numbers of the product by the atom
+    map) in black, unless their atoms are too far apart in the product, since a long line
+    across the structure would mean nothing (an O-H bond whose hydrogen went elsewhere).
+    The limit depends on the kind of bond: `BROKEN_MAX_DISTANCE_COVALENT` between two
+    atoms among the nonmetals, the metalloids and H, `BROKEN_MAX_DISTANCE_METAL` when a
+    metal atom is involved. Returns None without any bond."""
+    pairs = combined.get("pairs")
+    if pairs is None or not len(pairs):
+        return None
+    common = pairs[pairs["status"] == "common"]
+    to_product = combined.get("to_product", {})
+
+    def number(label: str) -> int:
+        return int(re.search(r"(\d+)", label).group(1))
+
+    name, unit = ("ICOBI", "in bond order") if quantity == "icobi" else ("-ICOHP", "eV")
+    limits = {**BROKEN_DISTANCES, **(broken_limits or {})}
+    bonds: dict[tuple[int, int], float] = {}
+    for _, r in common.iterrows():
+        a, b = sorted((number(r["atom1"]), number(r["atom2"])))
+        value = float(r["d_icobi" if quantity == "icobi" else "d_icohp"])
+        if np.isfinite(value):
+            bonds.setdefault((a, b), value)
+    if quantity == "icobi" and not bonds:
+        return None
+    bound = max((abs(v) for v in bonds.values()), default=0.0)
+    if bound <= tol:
+        bound = tol
+    low, blue, orange = (240, 240, 240), (31, 120, 180), (217, 95, 2)
+
+    def shade(v: float) -> str:
+        t = min(abs(v) / bound, 1.0)
+        end = blue if v > 0 else orange
+        return "".join(f"{int(round(l + (e - l) * t)):02x}" for l, e in zip(low, end))
+
+    lines = [f'load "{structure_copy}";',
+             f"# common bonds coloured by the change of {name}: blue strengthened, orange weakened, grey unchanged;",
+             "# formed contacts in green and broken contacts in black",
+             "background white; connect delete; set bondmode AND; spacefill 23%; wireframe 0.15;",
+             'set echo top left; font echo 16; color echo black; '
+             'echo "blue: strengthened, orange: weakened, grey: unchanged|green: formed, black: broken";',
+             'set echo bottom left; font echo 14; color echo black; '
+             f'echo "blue and orange: the larger the change of {name}, the darker the bond|(darkest at {bound:.2f} {unit} or more)";',
+             'set echo top left;']
+    for (a, b), v in sorted(bonds.items()):
+        color_hex = "bbbbbb" if abs(v) <= tol else shade(v)
+        lines.append(f"connect {{atomno={a}}} {{atomno={b}}} single; select atomno={a},atomno={b}; "
+                     f"color bonds [x{color_hex}];")
+    formed, broken = [], []
+    for _, r in pairs.iterrows():
+        if r["status"] == "formed":
+            formed.append(tuple(sorted((_atom_number(r["atom1"]), _atom_number(r["atom2"])))))
+        elif r["status"] == "broken":
+            mapping = to_product.get(r["reactant"], {})
+            a = mapping.get(_atom_number(str(r["atom1"]).split(" (")[0]))
+            b = mapping.get(_atom_number(str(r["atom2"]).split(" (")[0]))
+            if a and b:
+                far = False
+                if xyz is not None and symbols is not None and a <= len(xyz) and b <= len(xyz) \
+                        and a <= len(symbols) and b <= len(symbols):
+                    limit = limits[_broken_kind(symbols[a - 1], symbols[b - 1])]
+                    far = float(np.linalg.norm(xyz[a - 1] - xyz[b - 1])) > limit
+                if not far:
+                    broken.append(tuple(sorted((a, b))))
+    for color_hex, items in (("2ca02c", formed), ("000000", broken)):
+        for a, b in sorted(set(items)):
+            lines.append(f"connect {{atomno={a}}} {{atomno={b}}} single; select atomno={a},atomno={b}; "
+                         f"color bonds [x{color_hex}];")
+    if not bonds and not formed and not broken:
+        return None
+    lines.append("select all;")
+    return "\n".join(lines) + "\n"
+
+
+def _atom_number(label: str) -> int:
+    """First integer of an atom label such as ``Ru13`` or ``13``."""
+    return int(re.search(r"(\d+)", str(label)).group(1))
+
+
+# H, the nonmetals and the metalloids: a bond between two of them is covalent, short, and a broken one is only
+# drawn when the atoms are still near each other; any bond with a metal atom (M-M or M-X) has a longer reach.
+NONMETALS_AND_METALLOIDS = frozenset(
+    "H He B C N O F Ne Si P S Cl Ar Ge As Se Br Kr Sb Te I Xe At Rn".split())
+# Distance (A) beyond which a broken contact is not drawn, by kind of contact (keys of the reaction file
+# ``broken_distance_<key>``): H, B, C, N, O, F with each other; pairs with a heavier nonmetal or a
+# metalloid (Si, P, S, Cl, Ge, As, Se, Br, Sb, Te, I...); a metal with a nonmetal, a metalloid or H; two metals.
+BROKEN_DISTANCES = {"covalent": 2.0, "metalloid": 2.8, "metal_ligand": 3.0, "metal": 3.5}
+LIGHT_NONMETALS = frozenset("H B C N O F".split())
+BROKEN_MAX_DISTANCE_COVALENT = BROKEN_DISTANCES["covalent"]   # kept for compatibility
+BROKEN_MAX_DISTANCE_METAL = BROKEN_DISTANCES["metal"]
+
+
+def _broken_kind(sym1: str, sym2: str) -> str:
+    """Kind of contact of two elements, a key of `BROKEN_DISTANCES`."""
+    a, b = str(sym1).capitalize(), str(sym2).capitalize()
+    na, nb = a in NONMETALS_AND_METALLOIDS, b in NONMETALS_AND_METALLOIDS
+    if na and nb:
+        return "covalent" if a in LIGHT_NONMETALS and b in LIGHT_NONMETALS else "metalloid"
+    return "metal_ligand" if na or nb else "metal"
+
+
+def _print_reaction(label: str, energy: dict, combined: dict) -> None:
+    """Terminal report of one reaction: energy balance, charge transfer and contacts."""
+    print()
+    for line in _banner(f"Reaction: {energy['equation']}", char="="):
+        print(line)
+    t = energy["table"]
+    print(f" {'species':<18}{'role':<10}{'coef.':>7}{'E / eV':>16}  source")
+    for _, r in t.iterrows():
+        print(f" {r['species']:<18}{r['role']:<10}{r['coefficient']:>7g}{r['energy']:>16.6f}  {r['source']}")
+    print(f"\n Reaction energy: {color.BOLD if hasattr(color, 'BOLD') else ''}{energy['e_ev']:+.2f} eV = "
+          f"{energy['e_kcal']:+.1f} kcal.mol-1{color.OFF}  (products - reactants)")
+    for text in energy["warnings"]:
+        print(f"{color.RED} Warning: {text}.{color.OFF}")
+    frag = combined["fragments"]
+    if len(frag):
+        print()
+        print(" Charge transfer: sum over the atoms that have a counterpart (product - reactant)")
+        print(f" {'fragment':<22}{'atoms':>6}{'matched':>8}{'dQ Mull':>10}{'dQ Loew':>10}{'dQ pDOS':>10}"
+              f"{'dMagmom':>10}  from")
+        for _, r in frag.iterrows():
+            print(f" {r['fragment']:<22}{int(r['atoms']):>6}{int(r['matched']):>8}{r['q_mull_d']:>+10.3f}"
+                  f"{r['q_loew_d']:>+10.3f}{r['q_pdos_smear_d']:>+10.3f}{r['magmom_smear_d']:>+10.3f}  {r['reactants']}")
+    bc = combined["bandcenters"]
+    if len(bc):
+        print()
+        print(" Band centers relative to E_F (mean over the atoms of each set, eV)")
+        print(f" {'set':<22}{'atoms':>6}{'from':>12}{'reactant':>10}{'product':>10}{'delta':>9}"
+              f"{'react. (C)':>12}{'prod. (C)':>10}{'delta (C)':>10}{'e react.':>10}{'e prod.':>9}{'delta e':>9}"
+              f"   (C = conduction band, e = electrons per atom)")
+        for _, r in bc.iterrows():
+            print(f" {r['set']:<22}{int(r['atoms']):>6}{r['reactant']:>12}{r['reference']:>10.2f}"
+                  f"{r['system']:>10.2f}{r['delta']:>+9.2f}{r.get('reference_c', np.nan):>12.2f}"
+                  f"{r.get('system_c', np.nan):>10.2f}{r.get('delta_c', np.nan):>+10.2f}"
+                  f"{r.get('reference_n', np.nan):>10.2f}{r.get('system_n', np.nan):>9.2f}{r.get('delta_n', np.nan):>+9.2f}")
+    fn = combined.get("fragment_notes")
+    if fn:
+        for line in fn["warnings"] + fn["info"]:
+            print(" Fragments: " + line)
+    fb = combined.get("fragment_bonds")
+    if fb is not None and len(fb):
+        print()
+        print(" Bonds strengthened or weakened, by fragment (-ICOHP / eV, bonding positive; product - reactants)")
+        print(f" {'fragments':<30}{'common':>7}{'stronger':>9}{'weaker':>8}{'same':>6}{'sum d':>9}{'d ICOBI':>9}"
+              f"{'formed':>7}{'broken':>7}{'net':>9}{'net ICOBI':>11}  trend")
+        for _, r in fb.iterrows():
+            name = f"{r['a']} (intra)" if r["a"] == r["b"] else f"{r['a']} - {r['b']} (inter)"
+            print(f" {name:<30}{int(r['common']):>7}{int(r['strengthened']):>9}{int(r['weakened']):>8}"
+                  f"{int(r['unchanged']):>6}{r['d_icohp']:>+9.3f}{r['d_icobi']:>+9.3f}{int(r['formed']):>7}"
+                  f"{int(r['broken']):>7}{r['net_icohp']:>+9.3f}{r['net_icobi']:>+11.3f}  {r['trend']}")
+        print(f" {'Total':<30}{int(fb['common'].sum()):>7}{int(fb['strengthened'].sum()):>9}"
+              f"{int(fb['weakened'].sum()):>8}{int(fb['unchanged'].sum()):>6}{fb['d_icohp'].sum():>+9.3f}"
+              f"{fb['d_icobi'].sum():>+9.3f}{int(fb['formed'].sum()):>7}{int(fb['broken'].sum()):>7}"
+              f"{fb['net_icohp'].sum():>+9.3f}{fb['net_icobi'].sum():>+11.3f}")
+    sel = combined["selections"]
+    if len(sel):
+        print()
+        print(" Contacts (-ICOHP / eV, bonding positive; product - reactants)")
+        print(f" {'selection':<24}{'common':>7}{'delta sum':>11}{'formed':>8}{'sum':>9}{'broken':>8}{'sum':>9}{'net':>9}{'net ICOBI':>11}")
+        for _, r in sel.iterrows():
+            print(f" {r['selection']:<24}{int(r['common']):>7}{r['d_icohp']:>+11.3f}{int(r['formed']):>8}"
+                  f"{r['icohp_formed']:>9.3f}{int(r['broken']):>8}{r['icohp_broken']:>9.3f}{r['net_icohp']:>+9.3f}{r['net_icobi']:>+11.3f}")
+        print(f" {'Total':<24}{int(sel['common'].sum()):>7}{sel['d_icohp'].sum():>+11.3f}"
+              f"{int(sel['formed'].sum()):>8}{sel['icohp_formed'].sum():>9.3f}{int(sel['broken'].sum()):>8}"
+              f"{sel['icohp_broken'].sum():>9.3f}{sel['net_icohp'].sum():>+9.3f}{sel['net_icobi'].sum():>+11.3f}")
+        pl = combined["pairs"]
+        for status, title in (("formed", "Formed contacts"), ("broken", "Broken contacts")):
+            sub = pl[pl["status"] == status]
+            if len(sub):
+                print(f"\n {title}")
+                for _, r in sub.iterrows():
+                    d = r["dist_sys"] if status == "formed" else r["dist_ref"]
+                    v = r["icohp_sys"] if status == "formed" else r["icohp_ref"]
+                    print(f"   {r['selection']:<20}{r['pair']:<28}{d:>7.3f} A{v:>9.3f} eV")
+
+
+def run_reaction(
+    reaction_file: str | Path = REACTION_FILE_NAME,
+    control: str | Path = "selectLOBSTER.in",
+    structure: str | Path = "CONTCAR",
+    core_surface: str | Path | None = None,
+    product: str | None = None,
+    results: dict | None = None,
+) -> int:
+    """Analyse reactions: energy balance and differences product - reactants.
+
+    The file lists the species, each a LOBSTER folder, and the
+    reactions (``Ru13 + Acid -> Ads``). For each reaction the product that has a
+    folder is analysed with the control file, which uses the numbering of the
+    product. Each reactant that has a folder is compared with it; the atoms are
+    matched through ``atommap_<species>.dat`` next to the reaction file (the first
+    column holds the atoms of the product, the second those of the reactant, as in
+    `read_atom_map`), and the atoms of the control file are translated the same
+    way. Nothing is written in the folders that are read: everything goes to the
+    subfolder ``reaction`` of the folder of the reaction file.
+
+    Parameters
+    ----------
+    reaction_file : str or Path
+        The reaction file.
+    control : str or Path, default "selectLOBSTER.in"
+        Control file, looked for next to the reaction file, then in the current
+        directory, then in the product folder.
+    structure : str or Path, default "CONTCAR"
+        Structure file name inside each folder.
+    core_surface : str or Path, optional
+        Core/surface file; by default the ``CoreSurfaceAtoms.dat`` of each folder.
+    product : str, optional
+        Name of a species: only the reactions that give it are analysed.
+    results : dict, optional
+        Filled with ``out`` (the folder ``reaction``), ``reactions`` (one dict per
+        reaction: label, run, energy, reactants, combined tables, Jmol items) and
+        ``summary``.
+
+    Returns
+    -------
+    int
+        0 on success, 1 on a reported error.
+    """
+    import contextlib
+
+    try:
+        spec = read_reaction_file(reaction_file)
+        out = spec.base / REACTION_DIR_NAME
+        jobs = []
+        for reactants, products, text, line in spec.reactions:
+            if product is not None and product not in [n for _, n in products]:
+                continue
+            main = products[0][1]
+            refs = [n for _, n in reactants]
+            jobs.append((reactants, products, text, main, refs))
+        if not jobs:
+            raise ValueError("no reaction to analyse" + (f" for the product {product}" if product else ""))
+
+        unusable, seen = [], set()
+        for _, _, _, main, refs in jobs:
+            for name in [main] + refs:
+                folder = _species_folder(spec, name)
+                if folder.resolve() in seen:
+                    continue
+                seen.add(folder.resolve())
+                unusable += [f"{name} ({folder}): {t}" for t in check_lobster_complete(folder, structure)]
+        if unusable:
+            print(f"{color.RED}Incomplete calculations, nothing was written:{color.OFF}")
+            for text in unusable:
+                print(f"  {text}")
+            return 1
+
+        control = Path(control)
+        first_main = _species_folder(spec, jobs[0][3])
+        for candidate in ((spec.base / control) if not control.is_absolute() else control,
+                          control, first_main / control):
+            if candidate.exists():
+                control = candidate.resolve()
+                break
+        else:
+            raise ValueError(f"control file {control} not found next to {Path(reaction_file).name}, "
+                             "here or in the product folder")
+        out.mkdir(parents=True, exist_ok=True)
+
+        contexts: dict[tuple, _RefContext] = {}
+        summary_rows = []
+        done = []
+        for reactants, products, text, main, refs in jobs:
+            main_dir = _species_folder(spec, main)
+            # the core/surface file of the reaction folder, like the control file, uses the numbering of the product
+            product_cs = Path(core_surface) if core_surface else (
+                spec.base / "CoreSurfaceAtoms.dat" if (spec.base / "CoreSurfaceAtoms.dat").exists() else None)
+            prun = _load_diff_run(main_dir, control, Path(structure), product_cs, main)
+            collected = []
+            for name in refs:
+                ref_dir = _species_folder(spec, name)
+                map_file = spec.base / f"atommap_{name}.dat"
+                if name in spec.maps:      # the map written in the reaction file, kept in the output folder
+                    map_file = out / f"atommap_{name}.dat"
+                    map_file.write_text(f"! from {Path(reaction_file).name}\n" + "\n".join(spec.maps[name]) + "\n")
+                map_file = map_file if map_file.exists() else None
+
+                def translation(ref_symbols, map_file=map_file, prun=prun):
+                    mapping = read_atom_map(map_file, ref_symbols, prun.structure.symbols,
+                                            unlisted_by_number=False)
+                    return {s + 1: int(r) for s, r in enumerate(mapping) if r}
+
+                key = (ref_dir.resolve(), main_dir.resolve(), name)
+                if key not in contexts:
+                    try:
+                        contexts[key] = _make_ref_context(ref_dir, control, Path(structure), None, label=name,
+                                                          translation=translation,
+                                                          core_surface_of_product=prun.core_surface)
+                    except ValueError as exc:
+                        raise ValueError(f"{main} and {name}: {exc} The atoms of {main} are matched with those of "
+                                         f"{name} by the lines 'map {name} ...' of {Path(reaction_file).name} or by atommap_{name}.dat next to it.") from exc
+                d: dict = {}
+                quiet = io.StringIO()
+                with contextlib.redirect_stdout(quiet):
+                    try:
+                        _diff_one(contexts[key], main_dir, main, f"{_safe_name(main)}_vs_{_safe_name(name)}", None,
+                                  None, control, Path(structure), out, d, map_file=map_file, strict_map=True,
+                                  product_run=prun, light=True)
+                    except ValueError as exc:
+                        raise ValueError(f"{main} and {name}: {exc} The atoms of {main} are matched with those of "
+                                         f"{name} by the lines 'map {name} ...' of {Path(reaction_file).name} or by atommap_{name}.dat next to it.") from exc
+                print(f"\n Atoms of {main} matched with {name}: {d['n_matched']} of {d['n_unmatched'] + d['n_matched']}"
+                      f" ({d['n_unmatched']} without counterpart).")
+                for line in quiet.getvalue().splitlines():
+                    if "Warning" in line or "absent from" in line:
+                        print(line)
+                collected.append(d)
+            energy = reaction_energy(spec, reactants, products)
+            combined = _combine_reaction(prun, collected)
+            ctx = collected[0]["ctx"]
+            plotc_atoms = {k: prun.control.pdos_specs[k - 1].atom_indices(
+                prun.core_surface, prun.control.pdos_specs, prun.structure.symbols) for k in ctx.plotc}
+            tag = _safe_name(main)
+            jmol_items = _write_reaction_jmol(out, tag, main, prun, combined, ctx.plotc, ctx.set_name, plotc_atoms,
+                                              broken_limits=spec.broken_limits)
+            _print_reaction(main, energy, combined)
+
+            # files
+            props = combined["properties"]
+            props.to_csv(out / f"reaction_{tag}_properties.csv", index=False)
+            for name in ("fragments", "bandcenters", "selections", "pairs", "fragment_bonds"):
+                if len(combined[name]):
+                    frame = combined[name].drop(columns=[c for c in ("key", "kid") if c in combined[name].columns])
+                    frame.to_csv(out / f"reaction_{tag}_{name}.csv", index=False)
+            energy["table"].to_csv(out / f"reaction_{tag}_energy.csv", index=False)
+            descriptors = reaction_descriptor_table(prun, combined, energy)
+            descriptors.to_csv(out / f"reaction_{tag}_descriptors.csv", float_format="%.6f")
+            summary_rows.append({"product": main, "reaction": energy["equation"], "E_rxn_eV": energy["e_ev"],
+                                 "E_rxn_kcal.mol-1": energy["e_kcal"],
+                                 **{f"dQ_{r['fragment']}": r["q_mull_d"] for _, r in combined["fragments"].iterrows()}})
+            diagnostics = [integration_diagnostic(prun, spec.labels.get(main, main))] + [
+                integration_diagnostic(d["ctx"].run, spec.labels.get(d["reference"], d["reference"])) for d in collected]
+            done.append({"label": main, "tag": tag, "equation": energy["equation"], "run": prun, "energy": energy,
+                         "diagnostics": diagnostics,
+                         "reactants": collected, "combined": combined, "jmol_items": jmol_items,
+                         "dir": main_dir, "ctx": ctx, "core_surface_file": product_cs, "descriptors": descriptors, "spec": spec,
+                         "reactant_dirs": {n: _species_folder(spec, n) for n in refs}})
+        summary = pd.DataFrame(summary_rows)
+        summary.to_csv(out / "reaction_summary.csv", index=False)
+        if results is not None:
+            results.update({"out": out, "reactions": done, "summary": summary, "control": control})
+        print()
+        print(f"Files written to {out}: reaction_summary.csv and, for each product, the reaction_<product>_*.csv "
+              f"tables, the d*_<product>.dat files, <product>.xyz and the jmol_*.spt scripts.")
+    except (OSError, ValueError, ImportError, zipfile.BadZipFile) as exc:
+        print(f"error: {exc}")
+        return 1
+    return 0
+
+
+def reaction_descriptor_table(prun: "SelectLobster", combined: dict, energy: dict) -> pd.DataFrame:
+    """Descriptors of the product with the reaction: its per-atom table plus the energy and the differences.
+
+    The columns added to `atom_descriptor_table` are ``E_rxn / eV`` and ``E_rxn / kcal.mol-1`` (the
+    same on every row), ``reactant`` (the species the atom comes from) and the differences
+    product - reactant of the charges, the magnetic moment, the d band center, the valence and the
+    bond sums.
+    """
+    table = atom_descriptor_table(prun).copy()
+    props = combined["properties"].set_index("atom")
+    table["E_rxn / eV"] = energy["e_ev"]
+    table["E_rxn / kcal.mol-1"] = energy["e_kcal"]
+    table["reactant"] = props["reactant"].reindex(table.index).replace("", np.nan)
+    for key, name in (("q_mull", "d_q_mulliken / e"), ("q_loew", "d_q_loewdin / e"),
+                      ("q_pdos_smear", "d_q_pdos / e"), ("magmom_smear", "d_magmom / muB"),
+                      ("d_center", "d_d_center / eV"), ("valence", "d_valence"),
+                      ("icohp_sum", "d_-icohp_sum / eV"), ("icobi_sum", "d_icobi_sum")):
+        if f"{key}_d" in props.columns:
+            table[name] = props[f"{key}_d"].reindex(table.index)
+    return table
 
 
 def _build_arg_parser():
@@ -6033,7 +8739,7 @@ def _build_arg_parser():
         help="Write the summary (same text as printed to stdout) to a log file, "
              "in --lobster-dir. Give a path to choose a different one; with no "
              "path, the file is named after --lobster-dir's own folder name "
-             "(e.g. EtAc-LOBSTER.log).",
+             "(e.g. EtAc-LOBSTER.log). With --diff, the default is diff/diff.log.",
     )
     parser.add_argument(
         "--t", "--terminal", dest="terminal", action="store_true",
@@ -6042,6 +8748,12 @@ def _build_arg_parser():
              "orbitals are analysed); the terminal report is also used when no screen is "
              "available (SSH, cluster node) or when the window module is "
              "missing. The page is always saved as selectlobster_report.html.",
+    )
+    parser.add_argument(
+        "--outdir", default="descriptors-gui", metavar="NAME",
+        help="Subfolder of the LOBSTER folder that receives everything selectlobster writes (descriptors, "
+             "scripts for Jmol, CONTCAR.xyz and .cif, figures, report). Use . for the LOBSTER folder itself. "
+             "Default: %(default)s.",
     )
     parser.add_argument(
         "--browser", action="store_true",
@@ -6064,6 +8776,14 @@ def _build_arg_parser():
              "shown as extra numbers in the report and in cohp_coop.csv. COHP is "
              "the only property ever plotted; COOP is never drawn, with or "
              "without this flag.",
+    )
+    parser.add_argument(
+        "--gaussian", metavar="auto|lobster|WIDTH", default=None,
+        help="Offset (eV) above the integration limit used for the 'with smearing' "
+             "populations. auto (default): optimised so that the integrated pDOS "
+             "holds the right number of electrons, and checked against the Mulliken "
+             "charges of LOBSTER. lobster: the Gaussian width of LOBSTER. A number: "
+             "that value. Overrides the GAUSSIAN directive of the control file.",
     )
     parser.add_argument(
         "--ef-no-mid-gap", action="store_true",
@@ -6132,10 +8852,26 @@ def _build_arg_parser():
              "reference). Either a single reactions.in file, which names the "
              "systems (first word of each reaction line) and their references "
              "(the folder of the OUTCAR of the first term), or a reference "
-             "folder followed by the system folders. The control file is "
-             "written with the atom numbers of the reference; an optional "
+             "folder followed by the system folders. Only the selectLOBSTER.in "
+             "of the reference is used; an optional "
              "atommap.dat in each system folder matches its atoms with the "
-             "reference. Files are written in the current directory.",
+             "reference. The calculations must be complete. The report opens "
+             "in a window (tab Diff) unless --t is given; files are written "
+             "in the subfolder diff of the current directory.",
+    )
+    parser.add_argument(
+        "-r", "--reaction", nargs="?", const=REACTION_FILE_NAME, default=None, type=Path, metavar="FILE",
+        help="Analyse a reaction, for instance Ru13 + Acid -> Ads: the energy balance, "
+             "and the differences product - reactants (charges, magnetic moments, band "
+             "centers, contacts). FILE lists the species (each a LOBSTER folder) "
+"and the reactions, default %(const)s. The product is analysed with the "
+             "selectLOBSTER.in next to FILE, whose numbering is the one of the product; "
+             "atommap_<species>.dat next to FILE matches its atoms with those of each "
+             "reactant. Everything is written in the subfolder reaction.",
+    )
+    parser.add_argument(
+        "--product", default=None, metavar="NAME",
+        help="With --reaction: analyse only the reactions that give this species.",
     )
     parser.add_argument(
         "--reactions", type=Path, default=None, metavar="FILE",
@@ -6158,6 +8894,80 @@ def _import_gui():
     return gui
 
 
+def _looks_like_lobster_dir(path: str | Path, structure: str | Path = "CONTCAR") -> bool:
+    """True when `path` holds a LOBSTER calculation: a zip file, or a folder with the structure file and COHPCAR.lobster."""
+    path = Path(path)
+    if path.is_file():
+        return path.suffix.lower() == ".zip"
+    if not path.is_dir():
+        return False
+    structure = Path(structure)
+    has_structure = structure.is_file() if structure.is_absolute() else (path / structure).is_file()
+    return has_structure and (path / "COHPCAR.lobster").is_file()
+
+
+def _choose_directory(title: str, start: Path) -> tuple[Path | None, bool]:
+    """Ask for a folder with a graphical dialog.
+
+    Tries tkinter, then zenity and kdialog. Returns ``(folder, True)`` when a dialog was shown
+    (folder is None when it was cancelled) and ``(None, False)`` when no dialog is available.
+    """
+    start = start if start.is_dir() else Path.home()
+    try:
+        import tkinter
+        from tkinter import filedialog
+
+        root = tkinter.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except tkinter.TclError:
+            pass
+        try:
+            picked = filedialog.askdirectory(title=title, initialdir=str(start), mustexist=True, parent=root)
+        finally:
+            root.destroy()
+        return (Path(picked) if picked else None), True
+    except Exception:  # no tkinter, no display for it: try the tools of the desktop
+        pass
+    for cmd in ((["zenity", "--file-selection", "--directory", "--title=" + title, "--filename=" + str(start) + "/"]),
+                (["kdialog", "--getexistingdirectory", str(start), "--title", title])):
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError:
+            continue
+        picked = proc.stdout.strip()
+        return (Path(picked) if proc.returncode == 0 and picked else None), True
+    return None, False
+
+
+def _ask_lobster_dir(current: Path, structure: str | Path = "CONTCAR") -> Path | None:
+    """Ask for the folder of a LOBSTER calculation until it is valid; None if the person cancels.
+
+    Used when ``selectlobster`` is started in a folder without a calculation and without ``-d``.
+    """
+    here = current.resolve()
+    message = f"No LOBSTER calculation in {here}. Choose the folder of a calculation."
+    print(f"selectlobster: {message}")
+    while True:
+        picked, shown = _choose_directory(message, here)
+        if not shown:
+            print(f"error: no {Path(structure).name} in {here}, and no folder dialog is available "
+                  "(tkinter, zenity or kdialog). Start selectlobster in the calculation folder or use -d.")
+            return None
+        if picked is None:
+            print("selectlobster: no folder chosen, nothing to do.")
+            return None
+        if _looks_like_lobster_dir(picked, structure):
+            return picked
+        message = (f"{picked} holds no LOBSTER calculation (it needs {Path(structure).name} and COHPCAR.lobster). "
+                   "Choose another folder.")
+        print(f"selectlobster: {message}")
+        here = picked
+
+
 def main(argv: list[str] | None = None) -> int:
     """Command-line entry point (also usable as a console-script, see pyproject.toml).
 
@@ -6166,10 +8976,9 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = _build_arg_parser().parse_args(argv)
     if args.diff:
-        return run_diff(
-            args.diff, control=args.control, structure=args.structure,
-            core_surface=args.core_surface, reactions_file=args.reactions,
-        )
+        return _main_diff(args)
+    if args.reaction is not None:
+        return _main_reaction(args)
     in_notebook = "ipykernel" in sys.modules
     if args.terminal or (in_notebook and not args.window):
         return _run_report(args)
@@ -6179,6 +8988,13 @@ def main(argv: list[str] | None = None) -> int:
               + ("(select_lobster_gui.py not found)" if gui is None else "(no screen detected)")
               + ", printing the report.")
         return _run_report(args)
+    explicit_dir = any(a in ("-d", "--lobster-dir") or a.startswith(("--lobster-dir=", "-d="))
+                       for a in (argv if argv is not None else sys.argv[1:]))
+    if not explicit_dir and not _looks_like_lobster_dir(args.lobster_dir, args.structure):
+        chosen = _ask_lobster_dir(Path(args.lobster_dir), args.structure)
+        if chosen is None:
+            return 1
+        args.lobster_dir = chosen
 
     import contextlib
     buffer = io.StringIO()
@@ -6192,25 +9008,176 @@ def main(argv: list[str] | None = None) -> int:
     return _show_gui(gui, args, state, text, code)
 
 
-def _show_gui(gui, args, state: dict, text: str, code: int) -> int:
-    """Build the pages from a finished run and show them."""
+class _Tee:
+    """File-like object that writes to several streams (terminal and a buffer)."""
+
+    def __init__(self, *streams) -> None:
+        self.streams = streams
+
+    def write(self, text: str) -> int:
+        for stream in self.streams:
+            stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        for stream in self.streams:
+            stream.flush()
+
+
+def _main_diff(args) -> int:
+    """``--diff``: compare systems, print the tables and, with a screen, open the window.
+
+    The window shows the usual tabs of the reference and a Diff tab. The report
+    is also printed in the terminal with ``--t``, from a notebook, or without a
+    screen. ``-l`` saves the text without colours (default ``diff/diff.log``).
+    """
+    import contextlib
+    import copy
+    import io
+
+    in_notebook = "ipykernel" in sys.modules
+    gui = None
+    if not args.terminal and (not in_notebook or args.window):
+        gui = _import_gui()
+        if gui is not None and not gui.display_available():
+            gui = None
+    results: dict = {}
+    buffer = io.StringIO()
+    if gui is not None:
+        print("selectlobster: comparing the systems with the reference...")
+    stream = buffer if gui is not None else _Tee(sys.stdout, buffer)
+    with contextlib.redirect_stdout(stream):
+        code = run_diff(args.diff, control=args.control, structure=args.structure,
+                        core_surface=args.core_surface, reactions_file=args.reactions,
+                        results=results)
+    text = buffer.getvalue()
+    if args.log is not None:
+        log_path = (results.get("out", Path("diff")) / "diff.log") if args.log is True else Path(args.log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(re.sub(r"\x1b\[[0-9;]*m", "", text), encoding="utf-8")
+        print(f"\nLog written to {log_path}")
+    if gui is None or code != 0 or "reference" not in results:
+        if gui is not None:
+            print(text, end="")
+        return code
+
+    ref_args = copy.copy(args)
+    ref_args.lobster_dir = results["reference"].run.lobster_dir
+    ref_args.diff, ref_args.log = None, None
+    state: dict = {}
+    ref_buffer = io.StringIO()
+    with contextlib.redirect_stdout(ref_buffer):
+        code = _run_report(ref_args, state)
+    if "run" not in state:
+        print(ref_buffer.getvalue(), end="")
+        return code
+    return _show_gui(gui, ref_args, state, ref_buffer.getvalue(), code, diff=(results, text))
+
+
+def _main_reaction(args) -> int:
+    """``--reaction``: energy balance and differences product - reactants.
+
+    The window shows a Reaction tab first, then the usual tabs of the product with
+    the differences added (Atoms, pDOS, Bonds). The report is printed in the terminal
+    with ``--t``, from a notebook or without a screen. ``-l`` saves the text without
+    colours (default ``reaction/reaction.log``).
+    """
+    import contextlib
+    import copy
+    import io
+
+    in_notebook = "ipykernel" in sys.modules
+    gui = None
+    if not args.terminal and (not in_notebook or args.window):
+        gui = _import_gui()
+        if gui is not None and not gui.display_available():
+            gui = None
+    results: dict = {}
+    buffer = io.StringIO()
+    if gui is not None:
+        print("selectlobster: analysing the reaction...")
+    stream = buffer if gui is not None else _Tee(sys.stdout, buffer)
+    with contextlib.redirect_stdout(stream):
+        code = run_reaction(args.reaction, control=args.control, structure=args.structure,
+                            core_surface=args.core_surface, product=args.product, results=results)
+    text = buffer.getvalue()
+    if args.log is not None:
+        log_path = (results.get("out", Path(REACTION_DIR_NAME)) / "reaction.log") if args.log is True else Path(args.log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(re.sub(r"\x1b\[[0-9;]*m", "", text), encoding="utf-8")
+        print(f"\nLog written to {log_path}")
+    if gui is None or code != 0 or "reactions" not in results:
+        if gui is not None:
+            print(text, end="")
+        return code
+
+    rx = results["reactions"][0]
+    ref_args = copy.copy(args)
+    ref_args.lobster_dir = rx["dir"]
+    ref_args.reaction, ref_args.log = None, None
+    ref_args.control = results["control"]
+    ref_args.core_surface = rx["core_surface_file"] or args.core_surface
+    ref_args.outdir = str((results["out"] / rx["tag"]).absolute())   # nothing is written in the product folder
+    state: dict = {}
+    ref_buffer = io.StringIO()
+    with contextlib.redirect_stdout(ref_buffer):
+        code = _run_report(ref_args, state)
+    if "run" not in state:
+        print(ref_buffer.getvalue(), end="")
+        return code
+    rx["descriptors"].to_csv(state["out_dir"] / "atom_descriptors.csv", float_format="%.6f")
+    return _show_gui(gui, ref_args, state, ref_buffer.getvalue(), code, reaction=(results, text))
+
+
+def _show_gui(gui, args, state: dict, text: str, code: int,
+              diff: "tuple[dict, str] | None" = None,
+              reaction: "tuple[dict, str] | None" = None) -> int:
+    """Build the pages from a finished run and show them.
+
+    With `diff` (the `results` of `run_diff` and its text), the page of the
+    reference also has the Diff tab, and the scripts of the differences can be
+    loaded in Jmol from it."""
     run, out_dir = state["run"], state["out_dir"]
     name = run.lobster_dir.resolve().name
     notes = {"errors": [state["mo_error"]] if state.get("mo_error") else []}
     jmol_items = write_jmol_script_files(run, out_dir)
     mo_items = jmol_mo_script_items(run, out_dir) if state.get("do_mo") else []
+    title, page_path = "selectLOBSTER.in: " + name, out_dir / "selectlobster_report.html"
+    extra: dict = {}
+    full_text = gui.strip_ansi(text)
+    config: dict = {"workdir": str(out_dir.resolve()), "script_name": gui.PLOT_SCRIPT_NAME,
+                    "jmol_files": [item["file"] for item in jmol_items + mo_items]}
+    if diff is not None:
+        results, diff_text = diff
+        systems = results["systems"]
+        extra = {"extra_tabs": [("diff", "Diff", gui.render_diff_tab(results))],
+                 "extra_chips": [(f"diff: {len(systems)} system{'s' if len(systems) != 1 else ''}", "warn")]}
+        title += f" (diff, {len(systems)} system{'s' if len(systems) != 1 else ''})"
+        page_path = results["out"] / "selectlobster_diff.html"
+        full_text += "\n\n" + "=" * 100 + "\nDIFFERENCES\n" + "=" * 100 + "\n" + gui.strip_ansi(diff_text)
+        config["diff_dir"] = str(Path(results["out"]).resolve())
+        config["diff_files"] = [it["file"] for sysd in systems for it in sysd["jmol_items"]]
+    if reaction is not None:
+        results, reaction_text = reaction
+        rx = results["reactions"][0]
+        extra = {"lead_tabs": [("reaction", "Reaction", gui.render_reaction_tab(results))],
+                 "extra_chips": [(rx["equation"], "warn")], "reaction": rx}
+        title += " (reaction)"
+        page_path = results["out"] / "selectlobster_reaction.html"
+        full_text += "\n\n" + "=" * 100 + "\nREACTION\n" + "=" * 100 + "\n" + gui.strip_ansi(reaction_text)
+        config["diff_dir"] = str(Path(results["out"]).resolve())
+        config["diff_files"] = [it["file"] for r in results["reactions"] for it in r["jmol_items"]]
     pages = [(
-        "selectLOBSTER: " + name,
-        gui.render_report_html(run, state["atoms_table"], gui.strip_ansi(text), notes, jmol_items=jmol_items,
-                               mo_items=mo_items, mo_threshold=args.tmo, mo_error=state.get("mo_error", "")),
-        out_dir / "selectlobster_report.html",
+        title,
+        gui.render_report_html(run, state["atoms_table"], full_text, notes, jmol_items=jmol_items,
+                               mo_items=mo_items, mo_threshold=args.tmo, mo_error=state.get("mo_error", ""),
+                               **extra),
+        page_path,
     )]
     for _, _, path in pages:
         print(f"selectlobster: page written to {path}")
     print("selectlobster: opening the report (use --t for the terminal report).")
-    gui.show_windows(pages, use_window=not args.browser, config={
-        "workdir": str(out_dir.resolve()), "script_name": gui.PLOT_SCRIPT_NAME,
-        "jmol_files": [item["file"] for item in jmol_items + mo_items]})
+    gui.show_windows(pages, use_window=not args.browser, config=config)
     return code
 
 
@@ -6244,7 +9211,16 @@ def _run_report(args, state: dict | None = None) -> int:
             core_surface_file=args.core_surface,
             compute_coop=args.coop,
             ef_mid_gap=not args.ef_no_mid_gap, auto_run=False,
+            gaussian=args.gaussian,
         )
+
+        global _STRUCTURE_COPIES_DIR
+        out_dir = run.lobster_dir / args.outdir if args.outdir not in ("", ".") else run.lobster_dir
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            out_dir = run.lobster_dir
+        _STRUCTURE_COPIES_DIR = out_dir
 
         for line in _banner("selectlobster (select_lobster.py)", char="="):
             emit(line)
@@ -6257,6 +9233,8 @@ def _run_report(args, state: dict | None = None) -> int:
         _, run.timings["read_cohp_coop"] = run._timed_step("Read COHP/COOP", run.read_cohp_coop)
         if run.has_cobicar():
             _, run.timings["read_cobi"] = run._timed_step("Read COBI", run.read_cobi)
+        if run.has_doe():
+            _, run.timings["read_doe"] = run._timed_step("Read DOE", run.read_doe)
         emit()
         for line in run.cohp_header.summary_lines():
             emit(line)
@@ -6271,10 +9249,9 @@ def _run_report(args, state: dict | None = None) -> int:
                  f"and not up to the Fermi level itself. Use --ef-no-mid-gap to keep VASP's value.{color.OFF}")
         sigma_lobster = read_lobster_smearing(run.lobster_dir)
         sigma_in = run.control.gaussian_width
-        if not run.gaussian_from_input:
-            emit(f"Gaussian smearing width: {sigma_in:g} eV, read from LOBSTER "
-                 f"(no GAUSSIAN directive in {control_file.name}).")
-        elif sigma_lobster is not None and abs(sigma_lobster - sigma_in) > 1e-9:
+        if run.gaussian_mode == "lobster":
+            emit(f"Gaussian smearing width: {sigma_in:g} eV, read from LOBSTER.")
+        elif run.gaussian_mode == "value" and sigma_lobster is not None and abs(sigma_lobster - sigma_in) > 1e-9:
             emit(f"{color.RED}Warning: GAUSSIAN ({sigma_in:g} eV) in {control_file.name} differs from "
                  f"the Gaussian smearing used by LOBSTER ({sigma_lobster:g} eV).{color.OFF}")
         settings = lobster_settings_lines(run.lobster_dir)
@@ -6319,8 +9296,15 @@ def _run_report(args, state: dict | None = None) -> int:
                 emit(f"Integrated COOP (calc): {integ['coop_calc']:8.2f} e ({integ['coop_calc_per_interaction']:8.2f} e/pair)")
                 emit(f"Integrated COOP (read): {integ['coop_read']:8.2f} e ({integ['coop_read_per_interaction']:8.2f} e/pair)")
 
+        if run.doe_data is not None:
+            emit()
+            emit(_band_energy_line(run.doe_data))
         emit()
         _, run.timings["read_dos"] = run._timed_step("Read DOS", run.read_dos)
+        run.optimise_gaussian()
+        emit()
+        for line in gaussian_summary_lines(run):
+            emit(line)
         run.pdos_profiles, run.timings["compute_pdos"] = run._timed_step(
             "Calc pDOS", run.compute_pdos
         )
@@ -6347,6 +9331,10 @@ def _run_report(args, state: dict | None = None) -> int:
                 pad = " " * len(tag)
                 out(f"     {tag}BandC_F = {bcf:7.2f} eV   BandC_F0 = {bcf - e_fermi:7.2f} eV   "
                      f"BandW_F0 = {bm['bandwidth_fermi_window']:7.2f} eV^2")
+                if bm["band_center_conduction"] == bm["band_center_conduction"]:
+                    out(f"     {' ' * len(tag)}Conduction (empty states of the window): "
+                         f"BandC_C0 = {bm['band_center_conduction'] - e_fermi:7.2f} eV   "
+                         f"BandW_C0 = {bm['bandwidth_conduction']:7.2f} eV^2")
                 if args.print_wo_smearing:
                     out(f"     {pad}Int.(>EF         ) = {i_dos_ef:6.2f}  "
                          f"({i_dos_ef / n_atoms_real:6.2f} /atom [{n_atoms_real:3d} at])")
@@ -6373,6 +9361,7 @@ def _run_report(args, state: dict | None = None) -> int:
 
         run.charges = run.compute_charges_magnetic_moments()
         run.fragment_charges = run.compute_fragment_charges()
+        run.fragment_bonds = run.compute_fragment_bonds()
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         print(f"error: {exc}")
         print("Run 'selectlobster --help' for usage.")
@@ -6400,6 +9389,9 @@ def _run_report(args, state: dict | None = None) -> int:
     if run.fragment_charges is not None:
         emit()
         emit(format_fragment_table(run.fragment_charges, show_wo_smearing=args.print_wo_smearing))
+    if run.fragment_bonds is not None:
+        emit()
+        emit(format_fragment_bond_table(run.fragment_bonds))
 
     emit()
     for line in jmol_coupling_lines(run):
@@ -6410,7 +9402,6 @@ def _run_report(args, state: dict | None = None) -> int:
     # also works when --lobster-dir points at a .zip): one wide CSV per
     # category (not one per set), the charges/jMol .dat files, and the
     # fragment-charges table if there is one. No separate "-o" needed.
-    out_dir = run.lobster_dir
     write_jmol_data_files(run, out_dir)
     build_cohp_coop_csv(run).to_csv(out_dir / "cohp_coop.csv", index=False)
     build_pdos_csv(run).to_csv(out_dir / "pdos.csv", index=False)

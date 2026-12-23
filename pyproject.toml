@@ -1,6 +1,6 @@
 [project]
 name = "pyphyschemtools"
-version = "0.14.0"
+version = "0.15.0"
 description = "A comprehensive Python toolbox for physical chemistry and cheminformatics"
 authors = [{name = "Romuald POTEAU, LPCNO", email = "romuald.poteau@utoulouse.fr"}]
 readme = "README.md"
@@ -66,6 +66,9 @@ include = ["pyphyschemtools*"]
 [tool.setuptools.package-data]
 "pyphyschemtools" = [
     "resources/**",
+    "SelectLobster.md",
+    "selectlobster_*.png",
+    "selectlobster_*.svg",
     "data_examples/Kinetics/*",
     "data_examples/Molecules/*",
     "data_examples/Spectra/*",

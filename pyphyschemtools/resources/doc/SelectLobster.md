@@ -1,11 +1,15 @@
 # LOBSTER post-processing: selectlobster
 
-![selectLOBSTER logo](selectlobster_logo.svg)
+```{image} selectlobster_logo.svg
+:alt: selectLOBSTER logo
+:width: 45%
+```
 
 **`select_lobster.py` module and `selectlobster` command**
 
 `selectlobster` reads the output of [LOBSTER](https://schmeling.ac.rwth-aachen.de/cohp/) and turns it into the numbers and figures one actually needs: integrated COHP of chosen bonds, projected densities of states (pDOS) of chosen atoms and orbitals, band centers and widths, atomic charges, magnetic moments, and molecular orbitals that Jmol can display. It is the Python successor of the Fortran tool `selectLOBSTER`, with the same control file, and works both in a Jupyter notebook and from a terminal.
 
+* [Installation](#installation)
 * [Quick start](#quick-start)
 * [1. Principle](#principle)
 * [2. Input files](#input-files)
@@ -17,6 +21,48 @@
 * [8. Limitations](#limitations)
 * [References](#references)
 * [API reference](#api)
+
+---
+
+<a id="installation"></a>
+## Installation
+
+`selectlobster` is part of the Python package `pyphyschemtools`, so installing the package installs the command. The steps are the same on Linux, macOS and Windows, apart from the way a virtual environment is activated. Python 3.11 is the version used for the development; a recent Python 3 should do.
+
+**1. Check that Python is there.** Open a terminal (Terminal on Linux and macOS, PowerShell on Windows) and type `python3 --version` (on Windows, `py --version`). If the command is not found, install Python from [python.org](https://www.python.org/downloads/) (on Windows, tick "Add python.exe to PATH" in the installer) or through your system package manager.
+
+**2. Create a virtual environment.** It is a private folder with its own Python and its own packages, so that `pyphyschemtools` and its dependencies do not disturb anything else, and so that you can delete it and start again if something goes wrong. It is made once; the name `lobster` and the place are your choice.
+
+| System | Create it (once) | Activate it (each new terminal) |
+|---|---|---|
+| Linux, macOS | `python3 -m venv ~/venvs/lobster` | `source ~/venvs/lobster/bin/activate` |
+| Windows, PowerShell | `py -m venv $HOME\venvs\lobster` | `$HOME\venvs\lobster\Scripts\Activate.ps1` |
+| Windows, cmd.exe | `py -m venv %USERPROFILE%\venvs\lobster` | `%USERPROFILE%\venvs\lobster\Scripts\activate.bat` |
+
+Once the environment is active, the prompt starts with `(lobster)`. On Windows, if PowerShell refuses to run the activation script, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or use cmd.exe. With conda or mamba, `conda create -n lobster python=3.11` then `conda activate lobster` does the same job.
+
+**3. Install the package**, with the environment active:
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install pyphyschemtools
+```
+
+If `pyphyschemtools` is already installed in that environment, update it instead, which brings the latest `selectlobster`:
+
+```bash
+python -m pip install --upgrade pyphyschemtools
+```
+
+**4. Check it.**
+
+```bash
+selectlobster --help
+```
+
+The window of the report uses `pywebview`, which `pyphyschemtools` installs. On Windows and macOS it uses the web engine of the system and nothing more is needed. On Linux a backend is needed, for instance `python -m pip install "pywebview[qt]"`; see [section 4](#command-line) for the cases where the window does not open. On a machine without a screen, for instance a cluster seen through SSH, the report is printed in the terminal instead.
+
+**5. Use it.** Each time, activate the environment, go to the folder of a LOBSTER calculation and type `selectlobster`, see the [Quick start](#quick-start). To leave the environment, type `deactivate`. To remove everything, delete the folder of the environment.
 
 ---
 
@@ -997,20 +1043,20 @@ For the molecular orbitals, the simplest way in a notebook is `main(["-d", "Ru13
 
 References 1 to 4 are the ones the COHP reference page of the Dronskowski group asks to cite for a projected COHP analysis with LOBSTER. Reference 5 describes the later extensions of the program and reference 6 the crystal orbital bond index.
 
-1. R. Dronskowski, P. E. Blöchl, Crystal orbital Hamilton populations (COHP). Energy-resolved visualization of chemical bonding in solids based on density-functional calculations, *J. Phys. Chem.* **1993**, *97*, 8617-8624. DOI: 10.1021/j100135a014
-2. V. L. Deringer, A. L. Tchougréeff, R. Dronskowski, Crystal orbital Hamilton population (COHP) analysis as projected from plane-wave basis sets, *J. Phys. Chem. A* **2011**, *115*, 5461-5466. DOI: 10.1021/jp202489s
-3. S. Maintz, V. L. Deringer, A. L. Tchougréeff, R. Dronskowski, Analytic projection from plane-wave and PAW wavefunctions and application to chemical-bonding analysis in solids, *J. Comput. Chem.* **2013**, *34*, 2557-2567. DOI: 10.1002/jcc.23424
-4. S. Maintz, V. L. Deringer, A. L. Tchougréeff, R. Dronskowski, LOBSTER: A tool to extract chemical bonding from plane-wave based DFT, *J. Comput. Chem.* **2016**, *37*, 1030-1035. DOI: 10.1002/jcc.24300
-5. R. Nelson, C. Ertural, J. George, V. L. Deringer, G. Hautier, R. Dronskowski, LOBSTER: Local orbital projections, atomic charges, and chemical-bonding analysis from projector-augmented-wave-based density-functional theory, *J. Comput. Chem.* **2020**, *41*, 1931-1940. DOI: 10.1002/jcc.26353
-6. P. C. Müller, C. Ertural, J. Hempelmann, R. Dronskowski, Crystal orbital bond index: covalent bond orders in solids, *J. Phys. Chem. C* **2021**, *125*, 7959-7970. DOI: 10.1021/acs.jpcc.1c00718
-7. B. Hammer, J. K. Nørskov, Why gold is the noblest of all the metals, *Nature* **1995**, *376*, 238-240. DOI: 10.1038/376238a0
-8. B. Hammer, J. K. Nørskov, Electronic factors determining the reactivity of metal surfaces, *Surf. Sci.* **1995**, *343*, 211-220. DOI: 10.1016/0039-6028(96)80007-0
-9. B. Hammer, J. K. Nørskov, Theoretical surface science and catalysis, calculations and concepts, *Adv. Catal.* **2000**, *45*, 71-129. DOI: 10.1016/S0360-0564(02)45013-4
-10. (a) L. Cusinato, L. M. Martinez-Prieto, B. Chaudret, I. del Rosal, R. Poteau, Theoretical characterization of the surface composition of ruthenium nanoparticles in equilibrium with syngas, *Nanoscale* **2016**, *8*, 10974-10992. DOI: 10.1039/C6NR01191H; (b) L. Cusinato, I. del Rosal, R. Poteau, Shape, electronic structure and steric effects of organometallic nanocatalysts: relevant tools to improve the synergy between theory and experiments, *Dalton Trans.* **2017**, *46*, 378-395. DOI: 10.1039/C6DT04207D; (c) I.-T. Moraru, L. M. Martinez-Prieto, Y. Coppel, B. Chaudret, L. Cusinato, I. del Rosal, R. Poteau, A combined theoretical/experimental study highlighting the formation of carbides on Ru nanoparticles during CO hydrogenation, *Nanoscale* **2021**, *13*, 6902-6915. DOI: 10.1039/d0nr08735a; (d) L. Mallón, J. Navarro-Ruiz, C. Cerezo-Navarrete, N. Romero, I. del Rosal, J. García-Antón, R. Bofill, L. M. Martínez-Prieto, K. Philippot, R. Poteau, X. Sala, Effect of nitrogen and phosphorus doping of reduced graphene oxide in the hydrogen evolution catalytic activity of supported Ru nanoparticles, *ACS Appl. Mater. Interfaces* **2025**, *17*, 6198-6210. DOI: 10.1021/acsami.4c15547
+1. R. Dronskowski, P. E. Blöchl (**1993**). Crystal orbital Hamilton populations (COHP). Energy-resolved visualization of chemical bonding in solids based on density-functional calculations. *J. Phys. Chem.* **97**: 8617-8624. [doi](https://doi.org/10.1021/j100135a014)
+2. V. L. Deringer, A. L. Tchougréeff, R. Dronskowski (**2011**). Crystal orbital Hamilton population (COHP) analysis as projected from plane-wave basis sets. *J. Phys. Chem. A* **115**: 5461-5466. [doi](https://doi.org/10.1021/jp202489s)
+3. S. Maintz, V. L. Deringer, A. L. Tchougréeff, R. Dronskowski (**2013**). Analytic projection from plane-wave and PAW wavefunctions and application to chemical-bonding analysis in solids. *J. Comput. Chem.* **34**: 2557-2567. [doi](https://doi.org/10.1002/jcc.23424)
+4. S. Maintz, V. L. Deringer, A. L. Tchougréeff, R. Dronskowski (**2016**). LOBSTER: A tool to extract chemical bonding from plane-wave based DFT. *J. Comput. Chem.* **37**: 1030-1035. [doi](https://doi.org/10.1002/jcc.24300)
+5. R. Nelson, C. Ertural, J. George, V. L. Deringer, G. Hautier, R. Dronskowski (**2020**). LOBSTER: Local orbital projections, atomic charges, and chemical-bonding analysis from projector-augmented-wave-based density-functional theory. *J. Comput. Chem.* **41**: 1931-1940. [doi](https://doi.org/10.1002/jcc.26353)
+6. P. C. Müller, C. Ertural, J. Hempelmann, R. Dronskowski (**2021**). Crystal orbital bond index: covalent bond orders in solids. *J. Phys. Chem. C* **125**: 7959-7970. [doi](https://doi.org/10.1021/acs.jpcc.1c00718)
+7. B. Hammer, J. K. Nørskov (**1995**). Why gold is the noblest of all the metals. *Nature* **376**: 238-240. [doi](https://doi.org/10.1038/376238a0)
+8. B. Hammer, J. K. Nørskov (**1995**). Electronic factors determining the reactivity of metal surfaces. *Surf. Sci.* **343**: 211-220. [doi](https://doi.org/10.1016/0039-6028(96)80007-0)
+9. B. Hammer, J. K. Nørskov (**2000**). Theoretical surface science and catalysis, calculations and concepts. *Adv. Catal.* **45**: 71-129. [doi](https://doi.org/10.1016/S0360-0564(02)45013-4)
+10. (a) L. Cusinato, L. M. Martinez-Prieto, B. Chaudret, I. del Rosal, R. Poteau (**2016**). Theoretical characterization of the surface composition of ruthenium nanoparticles in equilibrium with syngas. *Nanoscale* **8**: 10974-10992. [doi](https://doi.org/10.1039/C6NR01191H); (b) L. Cusinato, I. del Rosal, R. Poteau (**2017**). Shape, electronic structure and steric effects of organometallic nanocatalysts: relevant tools to improve the synergy between theory and experiments. *Dalton Trans.* **46**: 378-395. [doi](https://doi.org/10.1039/C6DT04207D); (c) I.-T. Moraru, L. M. Martinez-Prieto, Y. Coppel, B. Chaudret, L. Cusinato, I. del Rosal, R. Poteau (**2021**). A combined theoretical/experimental study highlighting the formation of carbides on Ru nanoparticles during CO hydrogenation. *Nanoscale* **13**: 6902-6915. [doi](https://doi.org/10.1039/d0nr08735a); (d) L. Mallón, J. Navarro-Ruiz, C. Cerezo-Navarrete, N. Romero, I. del Rosal, J. García-Antón, R. Bofill, L. M. Martínez-Prieto, K. Philippot, R. Poteau, X. Sala (**2025**). Effect of nitrogen and phosphorus doping of reduced graphene oxide in the hydrogen evolution catalytic activity of supported Ru nanoparticles. *ACS Appl. Mater. Interfaces* **17**: 6198-6210. [doi](https://doi.org/10.1021/acsami.4c15547)
 
-11. M. Küpers, P. M. Konze, S. Maintz, S. Steinberg, A. M. Mio, O. Cojocaru-Mirédin, M. Zhu, M. Müller, M. Luysberg, J. Mayer, M. Wuttig, R. Dronskowski, Unexpected Ge-Ge contacts in the two-dimensional Ge<sub>4</sub>Se<sub>3</sub>Te phase and analysis of their chemical cause with the density of energy (DOE) function, *Angew. Chem. Int. Ed.* **2017**, *56*, 10204-10208. DOI: 10.1002/anie.201612121
+11. M. Küpers, P. M. Konze, S. Maintz, S. Steinberg, A. M. Mio, O. Cojocaru-Mirédin, M. Zhu, M. Müller, M. Luysberg, J. Mayer, M. Wuttig, R. Dronskowski (**2017**). Unexpected Ge-Ge contacts in the two-dimensional Ge<sub>4</sub>Se<sub>3</sub>Te phase and analysis of their chemical cause with the density of energy (DOE) function. *Angew. Chem. Int. Ed.* **56**: 10204-10208. [doi](https://doi.org/10.1002/anie.201612121)
 
-For a recent overview of the orbital-based analyses of LOBSTER, see P. C. Müller, L. S. Reitz, D. Hemker, R. Dronskowski, Orbital-based bonding analysis in solids, *Chem. Sci.* **2025**, *16*, 12212-12226. DOI: 10.1039/d5sc02936h
+For a recent overview of the orbital-based analyses of LOBSTER, see P. C. Müller, L. S. Reitz, D. Hemker, R. Dronskowski (**2025**). Orbital-based bonding analysis in solids. *Chem. Sci.* **16**: 12212-12226. [doi](https://doi.org/10.1039/d5sc02936h)
 
 References 7 to 9 are the ones of the d-band model. Reference 10 gathers four applications to ruthenium and supported nanoparticles, in chronological order, from the group of the author of this tool. Reference 11 introduces the density of energy.
 

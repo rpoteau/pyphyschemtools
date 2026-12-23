@@ -12,7 +12,7 @@
 
 # Changelog pyphyschemtools
 
-## [0.15.0] - 2026-12-23 "LOBSTER. selectlobster: reaction mode, bond orders, density of energy, interactive figure"
+## [0.15.0]-[0.15.1] - 2026-12-23 "LOBSTER. selectlobster: reaction mode, bond orders, density of energy, interactive figure"
 
 ### Added
 - **Reaction mode**: `selectlobster -r` (`--reaction`, with `--product NAME` and `--reactions FILE`) analyses the product of a reaction in full and compares each of its atoms with the reactant that holds it. The reaction file `lobster-reaction.in` declares the species (a LOBSTER folder each, with an optional display name between double quotes), the reactions with stoichiometric coefficients (`Ru13 + Acid -> Ads`) and the atom maps, either as `map <species> <atoms of the product> ; <atoms of the reactant>` lines or as `atommap_<species>.dat` files. Everything is written in a subfolder `reaction`; the LOBSTER folders that are read are never modified.

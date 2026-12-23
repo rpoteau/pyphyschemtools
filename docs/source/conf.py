@@ -10,7 +10,7 @@ project = 'pyphyschemtools'
 version = '0.15'
 copyright = '2026, Romuald Poteau'
 author = 'Romuald Poteau'
-release = '0.15.0'
+release = '0.15.1'
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
